@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  # The Rust crates in Cargo.lock, for security updates.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  # tests/requirements.txt is left out on purpose: Pillow, OpenCV and
+  # pillow-heif move only together with the port each one checks.
