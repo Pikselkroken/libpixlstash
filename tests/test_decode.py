@@ -541,7 +541,7 @@ def test_read_refuses_a_named_pipe_without_waiting_on_it(tmp_path):
     assert "not a regular file" in result.stdout, result.stderr
 
 
-_DECODE_WITH_A_LIMIT = """
+_DECODE_WITH_A_LIMIT = r"""
 import re, resource, sys
 import numpy  # loaded already in the server
 with open("/proc/self/status") as f:
@@ -942,7 +942,7 @@ def test_a_picture_too_large_for_the_memory_left_is_a_memory_error(
     assert result.stdout.startswith(outcome), result.stdout
 
 
-_FOUR_THREADS_WITH_A_LIMIT = """
+_FOUR_THREADS_WITH_A_LIMIT = r"""
 import re, resource, sys
 from concurrent.futures import ThreadPoolExecutor
 import numpy  # loaded already in the server
@@ -969,9 +969,9 @@ with ThreadPoolExecutor(4) as pool:
 @linux_only
 def test_large_pictures_decoded_at_once_are_checked_one_at_a_time(large_pictures):
     """Four threads read a progressive picture with room for one at a time.
-    Each check must see the memory the others are about to take, so each
-    picture either decodes or is a MemoryError. Run three times, since
-    without the lock the abort depends on timing."""
+    The lock makes each wait for the one before, so all four decode. Without
+    it the checks run side by side, and most are a MemoryError or the process
+    aborts. Run three times, since that depends on timing."""
     for _ in range(3):
         result = subprocess.run(
             [
@@ -979,7 +979,7 @@ def test_large_pictures_decoded_at_once_are_checked_one_at_a_time(large_pictures
                 "-c",
                 _FOUR_THREADS_WITH_A_LIMIT,
                 str(large_pictures / "progressive.jpg"),
-                "1360",
+                "1500",
             ],
             capture_output=True,
             text=True,
@@ -987,6 +987,4 @@ def test_large_pictures_decoded_at_once_are_checked_one_at_a_time(large_pictures
             env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
         )
         assert result.returncode == 0, (result.returncode, result.stderr[-2000:])
-        outcomes = result.stdout.split()
-        assert len(outcomes) == 4 and set(outcomes) <= {"decoded", "MemoryError"}
-        assert "decoded" in outcomes, outcomes
+        assert result.stdout.split() == ["decoded"] * 4, result.stdout

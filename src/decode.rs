@@ -1,4 +1,5 @@
-//! Decoding JPEG, PNG and WebP to the RGB pixels Pillow gives.
+//! Decoding pictures to the RGB pixels Pillow gives: JPEG, PNG, WebP, GIF,
+//! BMP and TIFF here, and HEIC, HEIF and AVIF through `heif` and `avif`.
 //!
 //! The backend opens a picture with Pillow and calls `convert("RGB")`. Every
 //! stored vector and tag came from those bytes, so the decoders here must

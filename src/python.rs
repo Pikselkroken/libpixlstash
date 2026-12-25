@@ -214,7 +214,8 @@ fn decode_error(err: DecodeError) -> PyErr {
     }
 }
 
-/// Decode a JPEG, PNG or WebP file's bytes to the RGB pixels
+/// Decode a picture file's bytes (JPEG, PNG, WebP, GIF, BMP, TIFF, and
+/// HEIC, HEIF and AVIF where the module has them) to the RGB pixels
 /// ``Image.open(...).convert("RGB")`` gives, as a ``uint8`` array of shape
 /// ``(height, width, 3)``, and the EXIF orientation (1 to 8) the backend
 /// would turn it by.

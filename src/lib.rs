@@ -1,7 +1,7 @@
 //! libpixlstash: the image and ML preprocessing PixlStash needs, in Rust.
 //!
-//! The first part of a Rust core for PixlStash (see `docs/libpixlstash-plan.md`
-//! in the repository). It reproduces, byte for byte, the image steps the
+//! The first part of a Rust core for PixlStash
+//! (<https://github.com/pikselkroken/pixlstash>). It reproduces, byte for byte, the image steps the
 //! models start with:
 //!
 //! - [`decode::decode`]: JPEG, PNG, WebP, GIF, BMP, TIFF and, with the
