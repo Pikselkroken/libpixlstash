@@ -22,14 +22,20 @@ TOLERANCE = 1e-5
 @pytest.fixture(scope="module")
 def python_wd14() -> Wd14Reference:
     """The backend's tagger, one picture per run so its probabilities come
-    from the same batch size as the chain's."""
-    return Wd14Reference()
+    from the same batch size as the chain's.
+
+    Both sides run ONNX Runtime on one thread. With the default, the work is
+    split by core count, and on Apple Silicon the two sides then differ by
+    about 1e-6 (bit-identical on x86-64)."""
+    return Wd14Reference(threads=1)
 
 
 @pytest.fixture(scope="module")
 def model(python_wd14) -> libpixlstash.Wd14Model:
     libpixlstash.load_onnxruntime(onnxruntime_library())
-    return libpixlstash.Wd14Model(python_wd14.model_path, python_wd14.csv_path)
+    return libpixlstash.Wd14Model(
+        python_wd14.model_path, python_wd14.csv_path, threads=1
+    )
 
 
 def test_the_general_tags_are_the_services(model, python_wd14):

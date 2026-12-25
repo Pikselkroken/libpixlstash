@@ -226,7 +226,7 @@ class Wd14Reference:
     """``WD14Service`` on the CPU, one picture per run: the model and tag list
     as it downloads them, and the general tags' probabilities as it reads them."""
 
-    def __init__(self) -> None:
+    def __init__(self, threads: int | None = None) -> None:
         # Local import: onnxruntime is only needed by the chain tests.
         import onnxruntime as ort
 
@@ -236,8 +236,11 @@ class Wd14Reference:
         self.csv_path = hf_hub_download(
             WD14_HF_REPO, WD14_CSV_FILE, revision=WD14_REVISION
         )
+        options = ort.SessionOptions()
+        if threads is not None:
+            options.intra_op_num_threads = threads
         self._session = ort.InferenceSession(
-            self.model_path, providers=["CPUExecutionProvider"]
+            self.model_path, options, providers=["CPUExecutionProvider"]
         )
         self._input_name = self._session.get_inputs()[0].name
         with open(self.csv_path, encoding="utf-8") as f:
