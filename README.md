@@ -1,31 +1,37 @@
 # libpixlstash
 
-The first part of a Rust core for [PixlStash](https://github.com/pikselkroken/pixlstash):
-the image steps its models start with, reproduced byte for byte, and the
-first processing chains, from a picture's file to its CLIP vector or its
-WD14 tags. The plan for the rest is in `docs/libpixlstash-plan.md` in the
-PixlStash repository.
+Fast picture decoding and model preprocessing in Rust, for Python, that
+gives exactly the bytes Pillow and OpenCV give. It is the image core of
+[PixlStash](https://github.com/pikselkroken/pixlstash), a picture library
+with ML tagging and search, and is usable on its own.
 
-PixlStash needs it to start. It reads and prepares pictures with it, so the
-stored vectors, tags and scores match those made before. It is published on
-its own because it holds native code: one wheel per platform, built once,
-instead of a compiler on every machine that installs PixlStash.
+- Decodes JPEG, PNG, WebP, GIF, BMP, TIFF, HEIC, HEIF and AVIF to RGB, as
+  `Image.open(...).convert("RGB")` does, and turns pictures upright by their
+  EXIF orientation as `ImageOps.exif_transpose` does.
+- Resizes as Pillow's `Image.resize` and OpenCV's `INTER_AREA` do, with no
+  tolerance: the same bytes, faster.
+- Prepares pictures for CLIP and WD14, and runs those models with ONNX
+  Runtime from file to vector or tags, several pictures at a time and
+  without holding Python's GIL.
 
 ```
 pip install libpixlstash
 ```
 
+Wheels are built for Linux (x86-64 and aarch64, glibc 2.28 or later),
+Apple Silicon macOS and Windows x64, for Python 3.11 and later.
+
 ## What it does
 
 | Function | Reproduces |
 |---|---|
-| `decode::decode` | `Image.open(...).convert("RGB")` for JPEG, PNG and WebP, plus the orientation `exif_transposed` turns by |
+| `decode::decode` | `Image.open(...).convert("RGB")` for JPEG, PNG and WebP, plus the orientation PixlStash's `exif_transposed` turns by |
 | `pillow::resize` | Pillow's `Image.resize` for `L`, `RGB` and `RGBA` images: box, bilinear, hamming, bicubic and Lanczos |
 | `pillow::resize_nearest` | Pillow's nearest neighbour, which it also uses for every `P` and `1` image |
 | `opencv::resize_area` | `cv2.resize` with `INTER_AREA`, on all three of OpenCV's paths |
 | `orient::exif_transpose` | `ImageOps.exif_transpose`, given the orientation value |
-| `preprocess::clip_preprocess` | `clip_service.preprocess_image`: CLIP's resize, crop and normalisation |
-| `preprocess::wd14_preprocess` | `ImageLoadingDatasetPrepper.preprocess_image`: WD14's padding and resize |
+| `preprocess::clip_preprocess` | open_clip's preprocessing for CLIP ViT-B-32: resize, crop and normalisation |
+| `preprocess::wd14_preprocess` | WD14's padding to a white square and `INTER_AREA` resize |
 
 From Python, `clip_preprocess_batch` and `wd14_preprocess_batch` prepare a
 list of pictures into one array, several pictures at a time.
@@ -56,7 +62,7 @@ when an allocation fails.
   square a row at a time, swapping and padding each row as it goes.
 - **Threads across pictures, not within one.** One picture's work is a few
   milliseconds, and pictures are independent. So the batch functions give each
-  thread a whole picture, and each function releases the GIL, so the backend's
+  thread a whole picture, and each function releases the GIL, so PixlStash's
   own loader threads run side by side too. Splitting one picture across
   threads would add coordination for no gain in throughput.
 - **Every picture is copied in, while the GIL is held.** Reading numpy's
@@ -102,7 +108,7 @@ use the C libraries Pillow's plugins use, at the same versions:
 - **HEIC and HEIF**: libheif 1.23.7 with libde265 1.1.3, the build
   pillow-heif 1.9.0 ships, called as its plugin calls them (`src/heif.rs`).
   libheif turns and crops the picture; pillow-heif's edits to the EXIF and
-  XMP orientation are copied, so the backend does not turn it twice. A HEIF
+  XMP orientation are copied, so PixlStash does not turn it twice. A HEIF
   holding AV1 is refused, as pillow-heif has no AV1 decoder.
 - **AVIF**: libavif 1.4.2 with dav1d 1.5.3 and libyuv, built as Pillow's
   wheels build them, called as Pillow's `_avif.c` calls them
@@ -117,7 +123,7 @@ broken blocks: the first entry for a tag wins, the first of several values
 counts, an entry with no data is skipped, a block that does not parse leaves
 the picture as stored, and XMP is read only when the block has no tag.
 `tests/test_decode.py` checks random pictures in every mode and random, often
-broken, metadata against Pillow and the backend's `exif_transposed`.
+broken, metadata against Pillow and PixlStash's `exif_transposed` (`tests/reference.py`).
 
 Damaged files are refused where Pillow refuses them:
 
@@ -189,7 +195,7 @@ Two changes bound that:
   working memory is checked before decoding. The rest is a ceiling that
   almost no picture comes near, so a small WebP does not need it free. A
   picture that needs more is valid but refused with a `ValueError`
-  ("libpixlstash does not decode this picture"), and the backend holds it
+  ("libpixlstash does not decode this picture"), and PixlStash holds it
   as undecodable until the file changes. Pillow needs about 370 MB for the
   1024x1024 example; here it would take about 670 MB.
 
@@ -206,7 +212,7 @@ Known limits, all on damaged files:
 - A PNG cut within the last two bytes of its compressed data opens in Pillow
   and is refused here. A PNG with a bad CRC where Pillow does not check one
   (the pixel chunks' own) is refused here too.
-- Only the first frame of an animation is decoded. The backend reads
+- Only the first frame of an animation is decoded. PixlStash reads
   animations through its video path.
 - libtiff refuses some broken TIFF directories, such as an entry that
   points past the end of the file, that open here when the strips the
@@ -228,7 +234,7 @@ Known limits, all on damaged files:
 
 ## Preparing pictures for a task
 
-`prepare` makes, from one decode, what a backend task makes from each
+`prepare` makes, from one decode, what a PixlStash task makes from each
 picture before its model runs. The task keeps its model; only the picture
 work moves here, off the GIL.
 
@@ -249,10 +255,10 @@ format the crate reads.
 
 ## Processing chains
 
-The goal is a backend without Python, and the processing chain comes first:
+PixlStash's goal is a backend without Python, and the processing chain comes first:
 the work every new picture goes through. With the `onnx` feature (on in the
 Python module), the crate runs models with ONNX Runtime, and `chain` takes a
-picture's file to a model's answer the way a backend task does:
+picture's file to a model's answer the way a PixlStash task does:
 
 - `chain::ClipImage`, from Python `ClipImageModel`: the image-embedding task.
   It reads the file, decodes it as stored (the task does not turn it
@@ -264,7 +270,7 @@ picture's file to a model's answer the way a backend task does:
 - `chain::Wd14`, from Python `Wd14Model`: the tagging task. It reads the
   file, decodes it and turns it upright, as the tagger's loader does,
   preprocesses it, runs the WD14 model, and picks the general tags at or
-  above the threshold, most probable first, named as the backend names
+  above the threshold, most probable first, named as PixlStash names
   them. The tag list is read from `selected_tags.csv` (at most 16 MiB)
   with Python's CSV rules. `tag_files` gives the tags; `probabilities` gives the numbers.
   The threshold is compared in `float32`, as numpy compares it.
@@ -276,7 +282,7 @@ read here yet: the tagger takes their first frame through OpenCV.
 ONNX Runtime is not linked in. `runtime::load` (`load_onnxruntime` in Python)
 loads its shared library at run time, once per process; the `onnxruntime`
 package's copy works, and so will a copy shipped beside a Rust binary. The
-API level is that of 1.24, the oldest the backend allows. Its threads do not
+API level is that of 1.24, the oldest PixlStash allows. Its threads do not
 spin between runs, because here they would spin while other threads decode.
 
 `tests/test_clip_chain.py` checks the vectors against open_clip's reference
@@ -304,11 +310,11 @@ at a time. Without the model, Rust decodes and prepares 1.6 to 1.9 times
 as many pictures, and that is what sets the pace on a GPU.
 
 Turning off spinning made the most difference: with it on, the Rust chain was
-no faster than Python on camera photos. The Python backend's own sessions
+no faster than Python on camera photos. PixlStash's own Python sessions
 spin, and may gain from the same change.
 
 Not done yet: GPU execution providers, the other models, batches of
-several pictures in one run, and the backend calling the chains.
+several pictures in one run, and PixlStash calling the chains.
 
 ## Why byte for byte
 
@@ -320,45 +326,53 @@ their original order and its 11-bit linear weights. Each is commented where it
 looks odd.
 
 The tests in `tests/test_parity.py` compare every function with Pillow,
-OpenCV and PixlStash's Python, with no tolerance. They include the images the
-stored CLIP reference vectors were made from.
+OpenCV and the Python code PixlStash used before this crate
+(`tests/reference.py`), with no tolerance. They include the images the CLIP
+reference vectors in `tests/data` were made from.
 
 ## Build and test
 
 ```
-cd libpixlstash
 cargo test                                    # the Rust tests, no Python needed
-pip install maturin && maturin develop --release
-cd ..
-python -m pytest libpixlstash/tests           # the parity tests
-python libpixlstash/benches/bench_preprocess.py
+python native/build.py                        # the C libraries, once
+pip install -r tests/requirements.txt maturin
+maturin develop --release                     # into the active virtual environment
+python -m pytest tests                        # the parity and chain tests
+python benches/bench_preprocess.py
 ```
 
-`maturin develop` needs a virtual environment with PixlStash installed
-(`pip install -e .` in the repository root), because the tests compare with its
-Python code.
+`native/build.py` needs cmake, ninja, meson, nasm (on x86-64), git and a C++
+compiler. The Python module (`--features python`, the default for `maturin`)
+links the C libraries for HEIC, HEIF and AVIF; the plain `cargo test` does
+not. `cargo test --features native` runs the Rust tests with them.
 
-The Python module (`--features python`, the default for `maturin`) links the
-C libraries for HEIC, HEIF and AVIF, and the plain `cargo test` above does
-not. Build them once first:
-
-```
-python native/build.py      # needs cmake, ninja, meson, nasm, git and a C++ compiler
-cargo test --features native
-```
+The chain tests download the CLIP and WD14 models from Hugging Face the first
+time. `tests/requirements.txt` pins the Pillow, OpenCV and pillow-heif
+versions the crate reproduces.
 
 `build.py` fetches each library at a pinned version, checks it, and builds
 it static, with its symbols hidden, into `target/native`. `build.rs` reads
 `target/native/link.txt`, or the folder in `LIBPIXLSTASH_NATIVE`.
 
+## Releases
+
+`.github/workflows/release.yml` builds the wheels, tests each on a clean
+machine, and publishes them to PyPI when a `v<version>` tag is pushed. The
+version comes from `Cargo.toml`, and the tag must match it. Its header lists
+the GitHub and PyPI settings it needs.
+
 ## Licence
 
-GPL-3.0-only, as PixlStash. The Pillow and OpenCV ports keep their sources'
-notices; see `THIRD_PARTY_NOTICES.md`. The decoders are dependencies, not
-ports: `zune-jpeg` (MIT, Apache-2.0 or Zlib), `png`, `image-webp` and
-`miniz_oxide` (each MIT or Apache-2.0), and for models `ort` and `ort-sys`
-(MIT or Apache-2.0) and `libloading` (ISC). Their notices must ship with any
-built wheel, as must ONNX Runtime's (MIT) when a build ships its library. The
-linked C libraries are libheif and libde265 (LGPL-3.0-or-later), libavif and
-dav1d (BSD-2-Clause) and libyuv (BSD-3-Clause); their licence files are in
-`target/native/licenses` after a build, and a wheel must carry them too.
+The library is Apache-2.0 (`LICENSE`). The Pillow and OpenCV ports keep their
+sources' notices (MIT-CMU, and OpenCV's BSD-style licence and Apache-2.0).
+
+A built wheel also contains libheif and libde265 (LGPL-3.0-or-later), libavif
+and dav1d (BSD-2-Clause), libyuv (BSD-3-Clause) and the Rust crates it
+compiles in. So the wheel as a whole is under those licences too. Every notice
+is in `THIRD_PARTY_NOTICES.md`, which ships in the wheel. ONNX Runtime is not
+in the wheel: the model runners load the library the `onnxruntime` package
+installs.
+
+The tests and benches (`tests/`, `benches/`) are GPL-3.0 (`tests/LICENSE`):
+they hold code copied from PixlStash, which is GPL-3.0. They are not part of
+the library or the wheel.

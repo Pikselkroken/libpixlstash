@@ -21,7 +21,7 @@ commit id, which git checks. Nothing unpinned is fetched: libavif's own
 
 Usage::
 
-    python libpixlstash/native/build.py [--prefix DIR] [--work DIR] [--jobs N]
+    python native/build.py [--prefix DIR] [--work DIR] [--jobs N]
 
 The prefix defaults to ``libpixlstash/target/native``, where ``build.rs``
 looks; ``LIBPIXLSTASH_NATIVE`` points ``build.rs`` elsewhere. Needs cmake,

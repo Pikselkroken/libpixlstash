@@ -3,7 +3,7 @@
 # runs on Linux with glibc 2.28 or newer, not only on the machine that built it.
 #
 #   docker run --rm -v "$PWD:/io" -w /io quay.io/pypa/manylinux_2_28_x86_64 \
-#       bash libpixlstash/native/build_manylinux.sh dist
+#       bash native/build_manylinux.sh dist
 #
 # Run from the repository root, which the image sees as /io. The wheel goes to
 # the folder given, relative to that root. Every tool is pinned: rustup-init
@@ -56,10 +56,10 @@ rm -rf "$tmp"
 python=/opt/python/cp312-cp312/bin/python
 "$python" -m venv /tmp/build-venv
 /tmp/build-venv/bin/pip install -q --require-hashes \
-  -r "$root/libpixlstash/native/build-requirements.txt"
+  -r "$root/native/build-requirements.txt"
 export PATH="/tmp/build-venv/bin:$PATH"
 
-cd "$root/libpixlstash"
+cd "$root"
 rustup show active-toolchain || rustup toolchain install
 python native/build.py
 # --compatibility makes maturin refuse a wheel that needs newer symbols than
@@ -69,5 +69,5 @@ maturin build --release --locked --compatibility "$platform" \
 
 # The checkout belongs to the runner's user, not to root in the image.
 owner=$(stat -c '%u:%g' "$root")
-chown -R "$owner" "$root/$out" "$root/libpixlstash/target"
+chown -R "$owner" "$root/$out" "$root/target"
 ls -l "$root/$out"
