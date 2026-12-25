@@ -279,5 +279,25 @@ def test_every_action_is_pinned_and_no_step_caches_or_installs_unhashed_tools():
                 assert "cache" not in step.get("with", {}), (name, step)
             if name in BUILDS:
                 for line in step.get("run", "").splitlines():
-                    if "pip install" in line:
+                    if re.search(r"\bpip3?\b.*\binstall\b", line):
                         assert "--require-hashes" in line, (name, line)
+                        assert not re.search(r"&&|\|\||;", line), (name, line)
+                    if "choco install" in line:
+                        assert "--version" in line, (name, line)
+                    if "maturin build" in line:
+                        assert "--locked" in line, (name, line)
+                image = step.get("env", {}).get("IMAGE")
+                if image is not None:
+                    assert re.search(r"@sha256:[0-9a-f]{64}$", image), (name, image)
+
+
+def test_every_job_builds_and_publishes_from_the_tagged_tree():
+    """Wrong if a checkout takes another ref, a job runs in a container or
+    with services the workflow does not pin, or a failure can be ignored."""
+    workflow = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))
+    for name, job in workflow["jobs"].items():
+        assert not {"container", "services", "continue-on-error"} & set(job), name
+        for step in job["steps"]:
+            assert "continue-on-error" not in step, (name, step)
+            if step.get("uses", "").startswith("actions/checkout@"):
+                assert step["with"] == {"persist-credentials": False}, (name, step)
