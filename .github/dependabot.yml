@@ -4,10 +4,15 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-  # The Rust crates in Cargo.lock, for security updates.
+    # A week for a bad release to be found and pulled before a PR offers it.
+    cooldown:
+      default-days: 7
+  # The Rust crates in Cargo.lock.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
   # tests/requirements.txt is left out on purpose: Pillow, OpenCV and
   # pillow-heif move only together with the port each one checks.

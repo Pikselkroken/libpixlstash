@@ -1,7 +1,7 @@
 # Every push to main and every pull request: the Rust checks, then the Python
-# module built on Linux, Apple Silicon macOS and Windows and tested against
-# Pillow, OpenCV, pillow-heif and ONNX Runtime (tests/requirements.txt).
-# Linux aarch64 is built and tested by the release workflow only.
+# module built on Linux (x86-64 and aarch64), Apple Silicon macOS and Windows
+# and tested against Pillow, OpenCV, pillow-heif and ONNX Runtime
+# (tests/requirements.txt).
 
 name: CI
 
