@@ -37,8 +37,8 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
-impl From<ort::Error> for ModelError {
-    fn from(error: ort::Error) -> Self {
+impl<R> From<ort::Error<R>> for ModelError {
+    fn from(error: ort::Error<R>) -> Self {
         ModelError(error.to_string())
     }
 }
@@ -47,7 +47,7 @@ impl From<ort::Error> for ModelError {
 /// version the backend allows. A newer library serves an older level.
 pub const MIN_ONNXRUNTIME: &str = "1.24";
 
-static RUNTIME: OnceLock<(PathBuf, Environment)> = OnceLock::new();
+static RUNTIME: OnceLock<Environment> = OnceLock::new();
 /// The library ONNX Runtime was loaded from. `ort` keeps it even when making
 /// the environment then fails, so a later load from another path would
 /// silently use this one; it is refused instead.
@@ -88,14 +88,13 @@ pub fn load(library: &Path) -> Result<(), ModelError> {
     *loaded = Some(library.to_path_buf());
     let environment = builder.with_name("libpixlstash").build()?;
     // Cannot fail: `LOADING` is held and the cell was empty.
-    let _ = RUNTIME.set((library.to_path_buf(), environment));
+    let _ = RUNTIME.set(environment);
     Ok(())
 }
 
 fn environment() -> Result<&'static Environment, ModelError> {
     RUNTIME
         .get()
-        .map(|(_, environment)| environment)
         .ok_or_else(|| ModelError::new("ONNX Runtime is not loaded; call load first"))
 }
 
@@ -133,14 +132,10 @@ impl Model {
         // would spin while other threads decode the next pictures, and slow
         // them down.
         let mut builder = Session::builder(environment()?)?
-            .with_auto_device(AutoDevicePolicy::PreferCPU)
-            .map_err(|e| ModelError::new(e.to_string()))?
-            .with_intra_op_spinning(false)
-            .map_err(|e| ModelError::new(e.to_string()))?;
+            .with_auto_device(AutoDevicePolicy::PreferCPU)?
+            .with_intra_op_spinning(false)?;
         if let Some(threads) = threads {
-            builder = builder
-                .with_intra_threads(threads)
-                .map_err(|e| ModelError::new(e.to_string()))?;
+            builder = builder.with_intra_threads(threads)?;
         }
         let session = builder.commit_from_file(path)?;
         let first = session

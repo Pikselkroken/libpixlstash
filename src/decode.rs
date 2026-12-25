@@ -372,8 +372,22 @@ fn decode_isobmff(_data: &[u8], format: Format) -> Result<Decoded, DecodeError> 
     )))
 }
 
-fn corrupt(error: impl fmt::Display) -> DecodeError {
+pub(crate) fn corrupt(error: impl fmt::Display) -> DecodeError {
     DecodeError::Corrupt(error.to_string())
+}
+
+/// Pixels of `channels` samples appended to `rgb` as `convert("RGB")` makes
+/// them: RGB copied, alpha dropped, and any other count taken as grey.
+pub(crate) fn extend_rgb(rgb: &mut Vec<u8>, samples: &[u8], channels: usize) {
+    match channels {
+        3 => rgb.extend_from_slice(samples),
+        4 => rgb.extend(samples.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]])),
+        _ => rgb.extend(samples.iter().flat_map(|&v| [v, v, v])),
+    }
+}
+
+pub(crate) fn truncated() -> DecodeError {
+    corrupt("image file is truncated")
 }
 
 pub(crate) fn decode_jpeg(data: &[u8]) -> Result<Image, DecodeError> {
@@ -489,20 +503,9 @@ fn jpeg_error(error: zune_jpeg::errors::DecodeErrors) -> DecodeError {
 /// The number of components the first scan holds, if the segments up to it
 /// can be walked.
 fn first_scan_components(data: &[u8]) -> Option<usize> {
-    let mut at = 2; // after SOI
-    while at + 4 <= data.len() {
-        if data[at] != 0xFF {
-            return None;
-        }
-        match data[at + 1] {
-            0xFF => at += 1, // fill byte
-            0xDA => return data.get(at + 4).map(|&n| usize::from(n)),
-            0x01 | 0xD0..=0xD8 => at += 2,
-            0xD9 => return None,
-            _ => at += 2 + usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]])),
-        }
-    }
-    None
+    first_scan(data)
+        .and_then(|at| data.get(at + 4))
+        .map(|&n| usize::from(n))
 }
 
 /// Whether an end-of-image marker follows the first scan. In scan data a
@@ -510,20 +513,25 @@ fn first_scan_components(data: &[u8]) -> Option<usize> {
 /// end of the image. The scan is found by walking the segments, because an
 /// EXIF thumbnail inside APP1 has a scan and an end marker of its own.
 fn ends_after_scan(data: &[u8]) -> bool {
+    first_scan(data).is_some_and(|at| data[at..].windows(2).any(|w| w == [0xFF, 0xD9]))
+}
+
+/// Where the first scan's marker is, if the segments up to it can be walked.
+fn first_scan(data: &[u8]) -> Option<usize> {
     let mut at = 2; // after SOI
     while at + 4 <= data.len() {
         if data[at] != 0xFF {
-            return false;
+            return None;
         }
         match data[at + 1] {
             0xFF => at += 1, // fill byte
-            0xDA => return data[at..].windows(2).any(|w| w == [0xFF, 0xD9]),
+            0xDA => return Some(at),
             0x01 | 0xD0..=0xD8 => at += 2,
-            0xD9 => return false,
+            0xD9 => return None,
             _ => at += 2 + usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]])),
         }
     }
-    false
+    None
 }
 
 fn decode_png(data: &[u8]) -> Result<Image, DecodeError> {
@@ -709,7 +717,7 @@ fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
         })?;
     if decoder.has_alpha() {
         let mut rgb = with_capacity(width * height * 3)?;
-        rgb.extend(buffer.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+        extend_rgb(&mut rgb, &buffer, 4);
         Ok(Image::new(width, height, 3, rgb)?)
     } else {
         Ok(Image::new(width, height, 3, buffer)?)

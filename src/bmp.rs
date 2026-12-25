@@ -22,20 +22,12 @@
 //! extension.
 
 use crate::Image;
-use crate::decode::{DecodeError, large_decode, with_capacity};
+use crate::decode::{DecodeError, corrupt, large_decode, truncated, with_capacity};
 use crate::image::check_size;
 
 /// Whether `data` starts like a BMP.
 pub fn sniff(data: &[u8]) -> bool {
     data.starts_with(b"BM")
-}
-
-fn corrupt(message: impl Into<String>) -> DecodeError {
-    DecodeError::Corrupt(message.into())
-}
-
-fn truncated() -> DecodeError {
-    corrupt("image file is truncated")
 }
 
 fn u16_at(data: &[u8], at: usize) -> Option<u16> {

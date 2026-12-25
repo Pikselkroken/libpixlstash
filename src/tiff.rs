@@ -38,7 +38,8 @@
 //! `within_budget`.
 
 use crate::decode::{
-    DecodeError, decode_jpeg, decode_jpeg_unconverted, jpeg_size, large_decode, with_capacity,
+    DecodeError, corrupt, decode_jpeg, decode_jpeg_unconverted, jpeg_size, large_decode, truncated,
+    with_capacity,
 };
 use crate::exif::{self, Entry};
 use crate::image::check_size;
@@ -85,16 +86,8 @@ pub fn sniff(data: &[u8]) -> bool {
     })
 }
 
-fn corrupt(message: impl Into<String>) -> DecodeError {
-    DecodeError::Corrupt(message.into())
-}
-
 fn unsupported(message: impl Into<String>) -> DecodeError {
     DecodeError::Unsupported(message.into())
-}
-
-fn truncated() -> DecodeError {
-    corrupt("image file is truncated")
 }
 
 /// IFD0's tags.

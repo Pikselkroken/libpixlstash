@@ -20,7 +20,7 @@
 //! OpenCV. [`is_animated`] tells the two apart without decoding pixels.
 
 use crate::Image;
-use crate::decode::{DecodeError, large_decode, with_capacity};
+use crate::decode::{DecodeError, corrupt, large_decode, truncated, with_capacity};
 use crate::image::check_size;
 
 /// The largest LZW table, as `GIFTABLE` in Pillow.
@@ -34,14 +34,6 @@ const READ_BLOCK: usize = 65536;
 /// Whether `data` starts like a GIF.
 pub fn sniff(data: &[u8]) -> bool {
     data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")
-}
-
-fn corrupt(message: impl Into<String>) -> DecodeError {
-    DecodeError::Corrupt(message.into())
-}
-
-fn truncated() -> DecodeError {
-    corrupt("image file is truncated")
 }
 
 /// A cursor over the file, read as Pillow's file object reads it: a read

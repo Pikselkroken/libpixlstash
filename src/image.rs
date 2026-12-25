@@ -101,17 +101,7 @@ impl Image {
         channels: usize,
         data: Vec<u8>,
     ) -> Result<Self, ImageError> {
-        check_size(width, height)?;
-        if !matches!(channels, 1 | 3 | 4) {
-            return Err(ImageError::Channels(channels));
-        }
-        let expected = width * height * channels;
-        if data.len() != expected {
-            return Err(ImageError::BufferSize {
-                expected,
-                actual: data.len(),
-            });
-        }
+        ImageView::new(width, height, channels, &data)?;
         Ok(Self {
             width,
             height,
@@ -198,15 +188,8 @@ impl Image {
     /// repeated in all three channels, and alpha is dropped. An RGB image is
     /// cloned.
     pub fn to_rgb(&self) -> Image {
-        let data = match self.channels {
-            3 => return self.clone(),
-            1 => self.data.iter().flat_map(|&v| [v, v, v]).collect(),
-            _ => self
-                .data
-                .chunks_exact(4)
-                .flat_map(|p| [p[0], p[1], p[2]])
-                .collect(),
-        };
+        let mut data = Vec::with_capacity(self.width * self.height * 3);
+        crate::decode::extend_rgb(&mut data, &self.data, self.channels);
         Image {
             width: self.width,
             height: self.height,
@@ -392,36 +375,15 @@ pub(crate) trait Rows {
     fn row<'a>(&'a self, y: usize, scratch: &'a mut Vec<u8>) -> &'a [u8];
 }
 
-impl Rows for Image {
-    fn width(&self) -> usize {
-        self.width
-    }
-
-    fn height(&self) -> usize {
-        self.height
-    }
-
-    fn channels(&self) -> usize {
-        self.channels
-    }
-
-    fn row<'a>(&'a self, y: usize, _scratch: &'a mut Vec<u8>) -> &'a [u8] {
-        Image::row(self, y)
-    }
-}
-
 /// Refuse a zero or oversized side, or more than [`MAX_PIXELS`] pixels.
 pub(crate) fn check_size(width: usize, height: usize) -> Result<(), ImageError> {
-    check_side(width, height)?;
-    if width * height > MAX_PIXELS {
-        return Err(ImageError::Size { width, height });
-    }
-    Ok(())
-}
-
-/// Refuse a zero side or one above [`MAX_SIDE`], whatever the pixel count.
-pub(crate) fn check_side(width: usize, height: usize) -> Result<(), ImageError> {
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+    // The sides first, so the product cannot overflow.
+    if width == 0
+        || height == 0
+        || width > MAX_SIDE
+        || height > MAX_SIDE
+        || width * height > MAX_PIXELS
+    {
         return Err(ImageError::Size { width, height });
     }
     Ok(())

@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use numpy::{PyArray1, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::create_exception;
@@ -30,8 +30,8 @@ use pyo3::exceptions::{PyMemoryError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::batch::panic_message;
-use crate::chain::{ChainError, ClipImage, DEFAULT_BATCH, Wd14, guarded};
+use crate::batch::{Panicked, guarded, guarded as no_panic, parallel_map, parallel_map_with};
+use crate::chain::{ChainError, ClipImage, DEFAULT_BATCH, Wd14};
 use crate::decode::DecodeError;
 use crate::image::{Image, ImageError, ImageView, check_size};
 use crate::prepare::{self, ClipPrepared, PrepareError};
@@ -182,11 +182,12 @@ fn panic_error(message: &str) -> PyErr {
     InternalError::new_err(format!("libpixlstash failed: {message}"))
 }
 
-/// Run `work`, turning a panic into [`panic_error`]. Every function and
-/// method of the module runs its body in this.
-fn no_panic<T>(work: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|payload| Err(panic_error(&panic_message(payload.as_ref()))))
+/// Every function and method of the module runs its body in [`no_panic`],
+/// which turns a panic into [`panic_error`].
+impl From<Panicked> for PyErr {
+    fn from(p: Panicked) -> Self {
+        panic_error(&p.0)
+    }
 }
 
 /// The ``OSError`` for a file that could not be read, with the system's
@@ -353,20 +354,16 @@ fn wd14_preprocess<'py>(
 /// would not run any faster, and each holds a copy of a picture.
 fn batch_threads(threads: Option<usize>, n: usize) -> PyResult<usize> {
     let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let wanted = match threads {
-        Some(0) => return Err(PyValueError::new_err("threads must be at least 1")),
-        Some(t) => t.min(cores),
-        None => cores,
-    };
+    let wanted = at_least_one("threads", threads)?.map_or(cores, |t| t.min(cores));
     Ok(wanted.min(n).max(1))
 }
 
-/// A model batch size from Python: at least 1.
-fn batch_size(batch: usize) -> PyResult<usize> {
-    if batch == 0 {
-        return Err(PyValueError::new_err("batch must be at least 1"));
+/// A count from Python, such as a batch size or a thread count: at least 1.
+fn at_least_one<T: Into<Option<usize>> + Copy>(name: &str, count: T) -> PyResult<T> {
+    match count.into() {
+        Some(0) => Err(PyValueError::new_err(format!("{name} must be at least 1"))),
+        _ => Ok(count),
     }
-    Ok(batch)
 }
 
 /// Prepare each of `images` with `work`, `threads` pictures at a time, into
@@ -402,79 +399,50 @@ where
         ))
     })?;
     out.resize(total, 0f32);
-    if n == 0 {
-        return Ok(out);
-    }
-
-    let next = AtomicUsize::new(0);
-    let failure: Mutex<Option<(usize, PyErr)>> = Mutex::new(None);
-    {
-        let slots: Vec<Mutex<&mut [f32]>> = out.chunks_mut(per).map(Mutex::new).collect();
-        py.detach(|| {
-            std::thread::scope(|scope| {
-                for _ in 0..threads {
-                    scope.spawn(|| {
-                        let mut spare = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= n {
-                                break;
-                            }
-                            if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                                break;
-                            }
-                            let copied = Python::attach(|py| {
-                                let array =
-                                    images[i].bind(py).extract::<PyReadonlyArrayDyn<'_, u8>>()?;
-                                copy_pixels(&array, std::mem::take(&mut spare))
-                            });
-                            let prepared = copied
-                                .and_then(|(img, _)| {
-                                    // A bug met on this picture names it, with
-                                    // the panic's own message.
-                                    let result = match std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(|| work(i, img.view())),
-                                    ) {
-                                        Ok(prepared) => prepared.map_err(value_error),
-                                        Err(payload) => {
-                                            Err(panic_error(&panic_message(payload.as_ref())))
-                                        }
-                                    };
-                                    spare = img.into_data();
-                                    result
-                                })
-                                .and_then(|values| {
-                                    // Checked so a wrong length is an error, not a
-                                    // panic in `copy_from_slice`.
-                                    if values.len() == per {
-                                        Ok(values)
-                                    } else {
-                                        Err(PyValueError::new_err(format!(
-                                            "prepared {} values, expected {per}",
-                                            values.len()
-                                        )))
-                                    }
-                                });
-                            match prepared {
-                                Ok(values) => slots[i]
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .copy_from_slice(&values),
-                                Err(err) => {
-                                    let mut slot =
-                                        failure.lock().unwrap_or_else(|e| e.into_inner());
-                                    if slot.as_ref().is_none_or(|(j, _)| i < *j) {
-                                        *slot = Some((i, err));
-                                    }
-                                }
-                            }
-                        }
-                    });
+    let failed = AtomicBool::new(false);
+    let slots: Vec<Mutex<&mut [f32]>> = out.chunks_mut(per).map(Mutex::new).collect();
+    let results = py.detach(|| {
+        parallel_map_with(n, threads, |spare: &mut Vec<u8>, i| -> PyResult<()> {
+            // Once a picture has failed, the rest are not started.
+            if failed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let result = Python::attach(|py| {
+                let array = images[i].bind(py).extract::<PyReadonlyArrayDyn<'_, u8>>()?;
+                copy_pixels(&array, std::mem::take(spare))
+            })
+            .and_then(|(img, _)| {
+                // A bug met on this picture names it, with the panic's own
+                // message.
+                let values = guarded(|| work(i, img.view()).map_err(value_error));
+                *spare = img.into_data();
+                values
+            })
+            .and_then(|values| {
+                // Checked so a wrong length is an error, not a panic in
+                // `copy_from_slice`.
+                if values.len() != per {
+                    return Err(PyValueError::new_err(format!(
+                        "prepared {} values, expected {per}",
+                        values.len()
+                    )));
                 }
+                slots[i]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .copy_from_slice(&values);
+                Ok(())
             });
-        });
-    }
-    match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            failed.fetch_or(result.is_err(), Ordering::Relaxed);
+            result
+        })
+    });
+    drop(slots);
+    match results
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, r)| Some((i, r.err()?)))
+    {
         Some((i, err)) => {
             // Keep the original error, a TypeError for a wrong dtype say, as
             // the cause. A bug stays an InternalError.
@@ -582,15 +550,14 @@ impl Cancel {
 /// The Python exception for one picture's [`PrepareError`], as
 /// [`chain_error`] gives them, and ``Cancelled`` for a picture a cancelled
 /// batch did not start.
-fn prepare_error(py: Python<'_>, err: PrepareError) -> Py<PyAny> {
-    let err = match err {
+fn prepare_error(err: PrepareError) -> PyErr {
+    match err {
         PrepareError::Read(e) => os_error(e),
         PrepareError::Decode(e) => decode_error(e),
         PrepareError::Image(e) => value_error(e),
         PrepareError::Cancelled => Cancelled::new_err("the batch was cancelled"),
         PrepareError::Panic(message) => panic_error(&message),
-    };
-    err.into_value(py).into_any()
+    }
 }
 
 /// The prepared pictures as ``(inputs, hashes, errors)``: CLIP's inputs as a
@@ -607,33 +574,56 @@ fn prepared<'py>(
     py: Python<'py>,
     results: Vec<Result<ClipPrepared, PrepareError>>,
 ) -> PyResult<Prepared<'py>> {
-    let n = results.len();
+    let (prepared, errors) = split(py, results, prepare_error)?;
+    let (inputs, hashes): (Vec<_>, Vec<_>) = prepared
+        .into_iter()
+        .map(|p| p.map(|p| (p.input, p.dhash)).unzip())
+        .unzip();
     let side = preprocess::CLIP_IMAGE_SIZE;
-    let per = 3 * side * side;
-    let mut inputs = Vec::new();
-    inputs
-        .try_reserve_exact(n * per)
-        .map_err(|e| PyMemoryError::new_err(format!("{n} CLIP inputs: {e}")))?;
-    let mut hashes = Vec::with_capacity(n);
+    Ok((rows(py, inputs, &[3, side, side])?, hashes, errors))
+}
+
+/// Each picture's answer, `None` where it failed, and a dict from the place
+/// of each picture that failed to its exception.
+fn split<'py, T, E>(
+    py: Python<'py>,
+    results: Vec<Result<T, E>>,
+    error: fn(E) -> PyErr,
+) -> PyResult<(Vec<Option<T>>, Bound<'py, PyDict>)> {
     let errors = PyDict::new(py);
+    let mut answers = Vec::with_capacity(results.len());
     for (i, result) in results.into_iter().enumerate() {
-        match result {
-            Ok(ClipPrepared { input, dhash }) => {
-                inputs.extend(input);
-                hashes.push(Some(dhash));
-            }
+        answers.push(match result {
+            Ok(answer) => Some(answer),
             Err(err) => {
-                inputs.extend(std::iter::repeat_n(f32::NAN, per));
-                hashes.push(None);
-                errors.set_item(i, prepare_error(py, err))?;
+                errors.set_item(i, error(err).into_value(py))?;
+                None
             }
+        });
+    }
+    Ok((answers, errors))
+}
+
+/// One row per picture, NaN for a picture that failed, as a ``float32``
+/// array of shape ``(len(rows), *shape)``.
+fn rows<'py>(
+    py: Python<'py>,
+    rows: Vec<Option<Vec<f32>>>,
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    let n = rows.len();
+    let per: usize = shape.iter().product();
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(n * per)
+        .map_err(|e| PyMemoryError::new_err(format!("{n} rows of {per} values: {e}")))?;
+    for row in rows {
+        match row {
+            Some(row) => values.extend(row),
+            None => values.extend(std::iter::repeat_n(f32::NAN, per)),
         }
     }
-    Ok((
-        to_float_array(py, inputs, vec![n, 3, side, side])?,
-        hashes,
-        errors,
-    ))
+    to_float_array(py, values, [&[n], shape].concat())
 }
 
 /// What the image embedding task makes from each picture file, from one
@@ -689,8 +679,8 @@ fn clip_prepare_frames<'py>(
             .map(|frame| to_image(frame).map(|(image, _)| image))
             .collect::<PyResult<Vec<Image>>>()?;
         let results = py.detach(|| {
-            crate::batch::parallel_map(images.len(), threads, |i| {
-                prepare::guarded(|| prepare::clip_prepare(&images[i]))
+            parallel_map(images.len(), threads, |i| {
+                guarded(|| prepare::clip_prepare(&images[i]))
             })
         });
         prepared(py, results)
@@ -703,8 +693,7 @@ fn clip_prepare_frames<'py>(
 fn dhash(py: Python<'_>, image: Bound<'_, PyAny>) -> PyResult<String> {
     no_panic(|| {
         let (img, _) = to_image(&image)?;
-        py.detach(|| prepare::dhash(&img))
-            .map_err(|err| PyErr::from_value(prepare_error(py, err).into_bound(py)))
+        py.detach(|| prepare::dhash(&img)).map_err(prepare_error)
     })
 }
 
@@ -718,15 +707,14 @@ fn model_error(err: ModelError) -> PyErr {
 /// decode or cannot be prepared; a `MemoryError` for a picture there is no
 /// memory for; a `RuntimeError` for a failed model; an [`InternalError`], a
 /// `RuntimeError` too, for a bug in this crate met on that picture.
-fn chain_error(py: Python<'_>, err: ChainError) -> Py<PyAny> {
-    let err = match err {
+fn chain_error(err: ChainError) -> PyErr {
+    match err {
         ChainError::Read(e) => os_error(e),
         ChainError::Model(e) => model_error(e),
         ChainError::Panic(message) => panic_error(&message),
         ChainError::Decode(e) => decode_error(e),
         other => PyValueError::new_err(other.to_string()),
-    };
-    err.into_value(py).into_any()
+    }
 }
 
 /// Load ONNX Runtime from its shared library, given as an absolute path
@@ -756,9 +744,7 @@ impl ClipImageModel {
     #[pyo3(signature = (path, threads = None))]
     fn new(py: Python<'_>, path: PathBuf, threads: Option<usize>) -> PyResult<Self> {
         no_panic(|| {
-            if threads == Some(0) {
-                return Err(PyValueError::new_err("threads must be at least 1"));
-            }
+            at_least_one("threads", threads)?;
             let inner = py
                 .detach(|| ClipImage::open(&path, threads))
                 .map_err(model_error)?;
@@ -786,23 +772,11 @@ impl ClipImageModel {
         batch: usize,
     ) -> PyResult<(Bound<'py, PyArrayDyn<f32>>, Bound<'py, PyDict>)> {
         no_panic(|| {
-            let n = paths.len();
-            let workers = batch_threads(workers, n)?;
-            let batch = batch_size(batch)?;
+            let workers = batch_threads(workers, paths.len())?;
+            let batch = at_least_one("batch", batch)?;
             let results = py.detach(|| self.inner.embed_files(&paths, workers, batch, upright));
-            let dims = ClipImage::DIMENSIONS;
-            let mut vectors = Vec::with_capacity(n * dims);
-            let errors = PyDict::new(py);
-            for (i, result) in results.into_iter().enumerate() {
-                match result {
-                    Ok(vector) => vectors.extend(vector),
-                    Err(err) => {
-                        vectors.extend(std::iter::repeat_n(f32::NAN, dims));
-                        errors.set_item(i, chain_error(py, err))?;
-                    }
-                }
-            }
-            Ok((to_float_array(py, vectors, vec![n, dims])?, errors))
+            let (vectors, errors) = split(py, results, chain_error)?;
+            Ok((rows(py, vectors, &[ClipImage::DIMENSIONS])?, errors))
         })
     }
 }
@@ -833,9 +807,7 @@ impl Wd14Model {
         threads: Option<usize>,
     ) -> PyResult<Self> {
         no_panic(|| {
-            if threads == Some(0) {
-                return Err(PyValueError::new_err("threads must be at least 1"));
-            }
+            at_least_one("threads", threads)?;
             let inner = py
                 .detach(|| Wd14::open(&model, &tags, threads))
                 .map_err(model_error)?;
@@ -866,26 +838,14 @@ impl Wd14Model {
         batch: usize,
     ) -> PyResult<(Bound<'py, PyArrayDyn<f32>>, Bound<'py, PyDict>)> {
         no_panic(|| {
-            let n = paths.len();
-            let workers = batch_threads(workers, n)?;
-            let batch = batch_size(batch)?;
+            let workers = batch_threads(workers, paths.len())?;
+            let batch = at_least_one("batch", batch)?;
             let results = py.detach(|| self.inner.probabilities_files(&paths, workers, batch));
-            let tags = self.inner.general_tags().len();
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(n * tags)
-                .map_err(|e| PyMemoryError::new_err(format!("{n} pictures of {tags} tags: {e}")))?;
-            let errors = PyDict::new(py);
-            for (i, result) in results.into_iter().enumerate() {
-                match result {
-                    Ok(row) => values.extend(row),
-                    Err(err) => {
-                        values.extend(std::iter::repeat_n(f32::NAN, tags));
-                        errors.set_item(i, chain_error(py, err))?;
-                    }
-                }
-            }
-            Ok((to_float_array(py, values, vec![n, tags])?, errors))
+            let (values, errors) = split(py, results, chain_error)?;
+            Ok((
+                rows(py, values, &[self.inner.general_tags().len()])?,
+                errors,
+            ))
         })
     }
 
@@ -908,7 +868,7 @@ impl Wd14Model {
     ) -> PyResult<(Vec<PictureTags>, Bound<'py, PyDict>)> {
         no_panic(|| {
             let workers = batch_threads(workers, paths.len())?;
-            let batch = batch_size(batch)?;
+            let batch = at_least_one("batch", batch)?;
             let exclude: HashSet<String> = exclude.into_iter().collect();
             let results = py.detach(|| {
                 self.inner
@@ -919,18 +879,7 @@ impl Wd14Model {
                     })
                     .collect::<Vec<_>>()
             });
-            let errors = PyDict::new(py);
-            let mut tags = Vec::with_capacity(results.len());
-            for (i, result) in results.into_iter().enumerate() {
-                match result {
-                    Ok(picked) => tags.push(Some(picked)),
-                    Err(err) => {
-                        tags.push(None);
-                        errors.set_item(i, chain_error(py, err))?;
-                    }
-                }
-            }
-            Ok((tags, errors))
+            split(py, results, chain_error)
         })
     }
 }

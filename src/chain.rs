@@ -23,7 +23,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::batch::{panic_message, parallel_map};
+use crate::batch::{Panicked, guarded, parallel_map};
 use crate::decode::{self, DecodeError};
 use crate::image::{ImageError, ImageView};
 use crate::preprocess::{self, CLIP_IMAGE_SIZE};
@@ -88,6 +88,12 @@ impl From<ImageError> for ChainError {
 impl From<ModelError> for ChainError {
     fn from(e: ModelError) -> Self {
         ChainError::Model(e)
+    }
+}
+
+impl From<Panicked> for ChainError {
+    fn from(p: Panicked) -> Self {
+        ChainError::Panic(p.0)
     }
 }
 
@@ -577,18 +583,6 @@ fn unit(vector: Vec<f32>) -> Vec<f32> {
         .into_iter()
         .map(|v| (f64::from(v) / norm) as f32)
         .collect()
-}
-
-/// Run one picture's work, turning a panic into [`ChainError::Panic`], so a
-/// bug met on one picture fails that picture and not the whole batch.
-///
-/// Rust's panic hook still prints the panic to stderr. Nothing the closure
-/// holds outlives it except a model's session, whose lock recovers from
-/// poisoning: ONNX Runtime does not run Rust code, so a panic cannot leave it
-/// half way through a call.
-pub(crate) fn guarded<T>(work: impl FnOnce() -> Result<T, ChainError>) -> Result<T, ChainError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|payload| Err(ChainError::Panic(panic_message(payload.as_ref()))))
 }
 
 #[cfg(test)]

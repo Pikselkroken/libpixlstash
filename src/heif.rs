@@ -26,7 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
-use crate::decode::{DecodeError, large_decode, with_capacity};
+use crate::decode::{DecodeError, corrupt, extend_rgb, large_decode, with_capacity};
 use crate::exif::Metadata;
 use crate::image::{Image, check_size};
 
@@ -411,14 +411,10 @@ impl Opened<'_> {
 /// gives it.
 fn to_rgb(row: &[u8], mode: Mode, rgb: &mut Vec<u8>) {
     match mode {
-        Mode::Rgb => rgb.extend_from_slice(row),
+        Mode::Rgb => extend_rgb(rgb, row, 3),
         Mode::Rgba {
             premultiplied: false,
-        } => {
-            for p in row.chunks_exact(4) {
-                rgb.extend_from_slice(&p[..3]);
-            }
-        }
+        } => extend_rgb(rgb, row, 4),
         // Pillow's rgba2rgb_ for RGBa.
         Mode::Rgba {
             premultiplied: true,
@@ -434,11 +430,7 @@ fn to_rgb(row: &[u8], mode: Mode, rgb: &mut Vec<u8>) {
                 }
             }
         }
-        Mode::Grey => {
-            for &v in row {
-                rgb.extend_from_slice(&[v, v, v]);
-            }
-        }
+        Mode::Grey => extend_rgb(rgb, row, 1),
         // pillow-heif shifts each sample to 16 bits; Pillow's I;16 to RGB
         // clips it at 255.
         Mode::Grey16(bits) => {
@@ -692,10 +684,6 @@ fn first_orientation(text: &[u8]) -> Option<u8> {
         from += at + 1;
     }
     None
-}
-
-fn corrupt(what: &str) -> DecodeError {
-    DecodeError::Corrupt(what.into())
 }
 
 fn check(error: HeifError) -> Result<(), DecodeError> {

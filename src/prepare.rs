@@ -19,7 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::batch::{panic_message, parallel_map};
+use crate::batch::{Panicked, guarded, parallel_map};
 use crate::decode::{self, DecodeError};
 use crate::image::{Image, ImageError, ImageView};
 use crate::pillow::{self, Filter};
@@ -76,6 +76,12 @@ impl From<DecodeError> for PrepareError {
 impl From<ImageError> for PrepareError {
     fn from(e: ImageError) -> Self {
         PrepareError::Image(e)
+    }
+}
+
+impl From<Panicked> for PrepareError {
+    fn from(p: Panicked) -> Self {
+        PrepareError::Panic(p.0)
     }
 }
 
@@ -158,15 +164,6 @@ pub fn clip_prepare_files(
         }
         guarded(|| clip_prepare_file(&paths[i]))
     })
-}
-
-/// Run one picture's work, turning a panic into [`PrepareError::Panic`], so
-/// a bug met on one picture fails that picture and not the whole batch.
-pub(crate) fn guarded<T>(
-    work: impl FnOnce() -> Result<T, PrepareError>,
-) -> Result<T, PrepareError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|payload| Err(PrepareError::Panic(panic_message(payload.as_ref()))))
 }
 
 #[cfg(test)]
