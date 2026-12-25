@@ -16,6 +16,7 @@ use std::sync::{Mutex, OnceLock};
 
 use ort::environment::Environment;
 use ort::session::Session;
+use ort::session::builder::AutoDevicePolicy;
 use ort::value::Tensor;
 
 /// Why a model could not be loaded or run.
@@ -125,10 +126,15 @@ impl Model {
     /// ONNX Runtime not loaded, a file that is not a model, or a model whose
     /// first input is not a `float32` tensor.
     pub fn open(path: &Path, threads: Option<usize>) -> Result<Model, ModelError> {
+        // `ort` asks ONNX Runtime to pick the most efficient device, which
+        // on a Mac can be CoreML, set up with none of its options, rather
+        // than the CPU this type promises.
         // ONNX Runtime's threads spin between runs by default. Here they
         // would spin while other threads decode the next pictures, and slow
         // them down.
         let mut builder = Session::builder(environment()?)?
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
+            .map_err(|e| ModelError::new(e.to_string()))?
             .with_intra_op_spinning(false)
             .map_err(|e| ModelError::new(e.to_string()))?;
         if let Some(threads) = threads {
