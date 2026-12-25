@@ -83,6 +83,21 @@ fn vector_part(n: usize) -> usize {
     n.saturating_sub(1) / 4 * 4
 }
 
+/// `c - a * b` in `f64` as OpenCV's build computes its linear weights,
+/// `(dx+1) - (sx+1)*inv_scale_x`: one C++ expression, so a fused
+/// multiply-subtract on aarch64 with clang and GCC alike.
+#[inline(always)]
+fn msub(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (-a).mul_add(b, c)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        c - a * b
+    }
+}
+
 /// `saturate_cast<uchar>(float)`: round half to even, then clip.
 fn saturate_u8(v: f32) -> u8 {
     if v.is_nan() {
@@ -223,7 +238,8 @@ fn area_fast<R: Rows>(
             let mut sum = 0i32;
             for row in &rows {
                 for sx in 0..scale_x {
-                    sum += i32::from(row[base + sx * cn]);
+                    // OpenCV's `int` sum wraps past 8.4 million pixels a block.
+                    sum = sum.wrapping_add(i32::from(row[base + sx * cn]));
                 }
             }
             d[dx] = saturate_u8(sum as f32 * scale);
@@ -240,7 +256,7 @@ fn area_fast<R: Rows>(
                     if sx0 + sx >= sw {
                         break;
                     }
-                    sum += i32::from(row[sx0 + sx]);
+                    sum = sum.wrapping_add(i32::from(row[sx0 + sx]));
                     count += 1;
                     sx += cn;
                 }
@@ -378,7 +394,7 @@ fn linear_area_mode<R: Rows>(
     let mut xmax = width;
     for dx in 0..width {
         let mut sx = cv_floor(dx as f64 * scale_x);
-        let mut fx = ((dx + 1) as f64 - (sx + 1) as f64 * inv_scale_x) as f32;
+        let mut fx = msub((sx + 1) as f64, inv_scale_x, (dx + 1) as f64) as f32;
         fx = if fx <= 0.0 {
             0.0
         } else {
@@ -406,7 +422,7 @@ fn linear_area_mode<R: Rows>(
     let mut ibeta = vec![0i16; height * 2];
     for dy in 0..height {
         let sy = cv_floor(dy as f64 * scale_y);
-        let mut fy = ((dy + 1) as f64 - (sy + 1) as f64 * inv_scale_y) as f32;
+        let mut fy = msub((sy + 1) as f64, inv_scale_y, (dy + 1) as f64) as f32;
         fy = if fy <= 0.0 {
             0.0
         } else {
@@ -488,6 +504,14 @@ mod tests {
         for (n, split) in [(1, 0), (4, 0), (5, 4), (8, 4), (9, 8), (1792, 1788)] {
             assert_eq!(vector_part(n), split, "n = {n}");
         }
+    }
+
+    #[test]
+    fn a_block_of_over_8_million_pixels_wraps_as_opencvs_int_sum() {
+        // 2904 x 2904 x 255 passes i32::MAX; cv2 gives 0 for a white picture.
+        let white = vec![255u8; 2904 * 2904];
+        let out = resize_area(ImageView::new(2904, 2904, 1, &white).unwrap(), 1, 1).unwrap();
+        assert_eq!(out.data(), &[0]);
     }
 
     #[test]

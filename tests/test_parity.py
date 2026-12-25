@@ -11,7 +11,7 @@ below.
 
 Run after building the module into the environment::
 
-    cd libpixlstash && maturin develop --release
+    maturin develop --release
     python -m pytest tests
 """
 
@@ -111,6 +111,17 @@ AREA_SIZES = [
     (7, 5, 2, 2),  # a shrink that leaves a partial cell
     (640, 480, 64, 36),  # the location-angle thumbnail
 ]
+
+
+def test_a_wide_enlargement_rounds_its_weights_as_opencv_does():
+    """OpenCV's linear weights for an enlargement are one C++ expression,
+    which aarch64 builds fuse into a multiply-subtract. Here the weight at
+    x = 46512 is 1031 unfused and 1032 fused, so the pixel comes out 7 or 8.
+    Only the aarch64 CI jobs can tell the two apart."""
+    pixels = np.full((1, 54614), 7, np.uint8)
+    pixels[0, 40955] = 8
+    want = cv2.resize(pixels, (62025, 1), interpolation=cv2.INTER_AREA)
+    np.testing.assert_array_equal(libpixlstash.resize_area(pixels, 62025, 1), want)
 
 
 @pytest.mark.parametrize("channels", [1, 3, 4])
