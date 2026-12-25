@@ -16,7 +16,6 @@ use std::sync::{Mutex, OnceLock};
 
 use ort::environment::Environment;
 use ort::session::Session;
-use ort::session::builder::AutoDevicePolicy;
 use ort::value::Tensor;
 
 /// Why a model could not be loaded or run.
@@ -127,12 +126,19 @@ impl Model {
     pub fn open(path: &Path, threads: Option<usize>) -> Result<Model, ModelError> {
         // `ort` asks ONNX Runtime to pick the most efficient device, which
         // on a Mac can be CoreML, set up with none of its options, rather
-        // than the CPU this type promises.
+        // than the CPU this type promises. ONNX Runtime's own CPU provider is
+        // named, so no plugin provider for the CPU is picked either.
         // ONNX Runtime's threads spin between runs by default. Here they
         // would spin while other threads decode the next pictures, and slow
         // them down.
-        let mut builder = Session::builder(environment()?)?
-            .with_auto_device(AutoDevicePolicy::PreferCPU)?
+        let environment = environment()?;
+        // With no device given, ort's own policy would pick one again.
+        let cpu = environment
+            .devices()
+            .find(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider"))
+            .ok_or_else(|| ModelError::new("ONNX Runtime lists no CPU device"))?;
+        let mut builder = Session::builder(environment)?
+            .with_devices([cpu], None)?
             .with_intra_op_spinning(false)?;
         if let Some(threads) = threads {
             builder = builder.with_intra_threads(threads)?;
@@ -168,8 +174,8 @@ impl Model {
         &self.input_shape
     }
 
-    /// The most inputs one run takes: the first dimension of the input, or
-    /// `None` when the model leaves it open.
+    /// The most inputs one run takes: the input's first dimension when the
+    /// export fixes it (CLIP's takes 1), or `None` when it is left open.
     pub fn max_batch(&self) -> Option<usize> {
         match self.input_shape.first() {
             Some(&n) if n > 0 => usize::try_from(n).ok(),
@@ -210,17 +216,7 @@ impl Model {
         }
         let mut batch_shape = vec![n];
         batch_shape.extend_from_slice(shape);
-        let output = self.run(&batch_shape, stacked)?;
-        if output.len() % n != 0 {
-            return Err(ModelError::new(format!(
-                "the model gave {} values for {n} inputs",
-                output.len()
-            )));
-        }
-        Ok(output
-            .chunks_exact(output.len() / n)
-            .map(<[f32]>::to_vec)
-            .collect())
+        split_outputs(&self.run(&batch_shape, stacked)?, n)
     }
 
     /// Run the model on one input of `shape`, and give its first output.
@@ -234,5 +230,34 @@ impl Model {
         let outputs = session.run(ort::inputs![self.input.as_str() => tensor])?;
         let (_, data) = outputs[0].try_extract_tensor::<f32>()?;
         Ok(data.to_vec())
+    }
+}
+
+/// A batch's output, `n` equal shares of at least one value each.
+fn split_outputs(output: &[f32], n: usize) -> Result<Vec<Vec<f32>>, ModelError> {
+    if output.is_empty() || !output.len().is_multiple_of(n) {
+        return Err(ModelError::new(format!(
+            "the model gave {} values for {n} inputs",
+            output.len()
+        )));
+    }
+    Ok(output
+        .chunks_exact(output.len() / n)
+        .map(<[f32]>::to_vec)
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outputs_split_evenly_or_fail_without_a_panic() {
+        assert_eq!(
+            split_outputs(&[1.0, 2.0, 3.0, 4.0], 2).unwrap(),
+            vec![vec![1.0, 2.0], vec![3.0, 4.0]]
+        );
+        assert!(split_outputs(&[1.0, 2.0, 3.0], 2).is_err());
+        assert!(split_outputs(&[], 2).is_err());
     }
 }

@@ -13,7 +13,8 @@ work is spread over the cores.
   (``Image.open(path).convert("RGB")``) and preprocesses each picture, then
   ``ClipService`` runs the model on the batch.
 - Rust is ``ClipImageModel.embed_files``: one worker per core reads,
-  decodes, preprocesses and runs each picture; runs take turns on the model.
+  decodes and preprocesses, and the model runs on batches (of one for this
+  export) while the next pictures are prepared.
 
 For WD14, Python is ``WD14Service.tag_images`` (its loader threads, then
 the model on batches of 8) and Rust is ``Wd14Model.tag_files``.

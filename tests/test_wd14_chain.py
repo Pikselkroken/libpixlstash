@@ -21,8 +21,8 @@ TOLERANCE = 1e-5
 
 @pytest.fixture(scope="module")
 def python_wd14() -> Wd14Reference:
-    """The backend's tagger, one picture per run so its probabilities come
-    from the same batch size as the chain's."""
+    """The backend's tagger, one picture per run. The chain's batches must
+    give the same probabilities."""
     return Wd14Reference()
 
 
@@ -142,12 +142,15 @@ def test_batches_give_each_picture_its_own_answer_in_place(model, tmp_path):
     paths = sample_files(tmp_path)
     broken = tmp_path / "broken.jpg"
     broken.write_bytes(b"not a picture")
-    paths.insert(2, broken)
+    # In the middle of the first batch of three, so its neighbours on both
+    # sides share the batch it is left out of.
+    paths.insert(1, broken)
     alone, alone_errors = model.probabilities(paths, batch=1)
     batched, errors = model.probabilities(paths, batch=3)
-    assert list(errors) == list(alone_errors) == [2]
-    assert np.isnan(batched[2]).all()
-    rows = [i for i in range(len(paths)) if i != 2]
+    assert list(errors) == list(alone_errors) == [1]
+    assert type(errors[1]) is ValueError, errors[1]
+    assert np.isnan(batched[1]).all()
+    rows = [i for i in range(len(paths)) if i != 1]
     np.testing.assert_allclose(batched[rows], alone[rows], atol=TOLERANCE, rtol=0)
     # Each row differs from its neighbours: no picture got another's row.
     assert all(not np.allclose(batched[a], batched[b]) for a, b in zip(rows, rows[1:]))

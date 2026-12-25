@@ -4,7 +4,8 @@
 //! so its answers match the ones already stored:
 //!
 //! - [`ClipImage`]: the image-embedding task. The file is decoded as stored,
-//!   not turned upright (the task opens it with `Image.open(...).convert("RGB")`),
+//!   not turned upright (the task opens it with `Image.open(...).convert("RGB")`;
+//!   `embed_files` turns it upright when asked),
 //!   preprocessed as `clip_service.preprocess_image` does, run through the
 //!   CLIP visual model and scaled to unit length.
 //! - [`Wd14`]: the WD14 tagger. The file is decoded and turned upright, as
@@ -369,9 +370,10 @@ fn batch_size(model: &Model, batch: usize) -> usize {
 
 /// For each of `n` pictures, in order: `prepare(i)` on `workers` threads,
 /// one picture per thread, then `run` on up to `batch` prepared pictures at
-/// once, then `finish` on each picture's output. The next batch is prepared
-/// while `run` works on the last one. A picture that fails to prepare is
-/// left out of its batch; a failed run fails each picture in it.
+/// once, then `finish` on each picture's output. Each step prepares enough
+/// whole batches to keep every worker busy, and the next step is prepared
+/// while `run` works through the last one. A picture that fails to prepare
+/// is left out of its batch; a failed run fails each picture in it.
 fn batched<T: Send>(
     n: usize,
     workers: usize,
@@ -422,13 +424,26 @@ fn batched<T: Send>(
     let mut results = Vec::with_capacity(n);
     std::thread::scope(|scope| {
         let mut running = None;
-        for start in (0..n).step_by(batch) {
-            let count = batch.min(n - start);
+        // A batch of one, as the CLIP export takes, must still prepare
+        // `workers` pictures at a time.
+        let step = workers.max(1).div_ceil(batch) * batch;
+        for start in (0..n).step_by(step) {
+            let count = step.min(n - start);
             let prepared = parallel_map(count, workers, |i| guarded(|| prepare(start + i)));
             if let Some(done) = running.take() {
                 results.extend(join(done));
             }
-            running = Some(scope.spawn(move || run_one(prepared)));
+            running = Some(scope.spawn(move || {
+                let mut prepared = prepared.into_iter();
+                let mut done = Vec::with_capacity(count);
+                loop {
+                    let one: Vec<_> = prepared.by_ref().take(batch).collect();
+                    if one.is_empty() {
+                        break done;
+                    }
+                    done.extend(run_one(one));
+                }
+            }));
         }
         if let Some(done) = running {
             results.extend(join(done));
@@ -588,6 +603,7 @@ fn unit(vector: Vec<f32>) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
@@ -636,6 +652,39 @@ mod tests {
             assert!(matches!(r, Err(ChainError::Model(m)) if m.to_string().contains("picture 4")));
         }
         assert!(matches!(results[6], Ok(v) if v == 60.0));
+    }
+
+    #[test]
+    fn a_batch_of_one_still_prepares_workers_pictures_at_a_time() {
+        let (active, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let sizes = Mutex::new(Vec::new());
+        let results = batched(
+            8,
+            4,
+            1,
+            |i| {
+                most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(vec![i as f32])
+            },
+            |inputs| {
+                sizes.lock().unwrap().push(inputs.len());
+                Ok(inputs.to_vec())
+            },
+            |output| Ok(output[0]),
+        );
+        assert!(
+            most.load(Ordering::SeqCst) > 1,
+            "pictures were prepared one at a time"
+        );
+        assert_eq!(*sizes.lock().unwrap(), vec![1; 8]);
+        assert!(
+            results
+                .iter()
+                .enumerate()
+                .all(|(i, r)| matches!(r, Ok(v) if *v == i as f32))
+        );
     }
 
     #[test]
