@@ -23,7 +23,7 @@ Usage::
 
     python native/build.py [--prefix DIR] [--work DIR] [--jobs N]
 
-The prefix defaults to ``libpixlstash/target/native``, where ``build.rs``
+The prefix defaults to ``target/native``, where ``build.rs``
 looks; ``LIBPIXLSTASH_NATIVE`` points ``build.rs`` elsewhere. Needs cmake,
 ninja, meson, nasm (x86-64) and a C and C++ compiler: on Windows, MSVC's,
 from a shell where ``vcvars64.bat`` has run.

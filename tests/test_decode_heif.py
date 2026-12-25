@@ -11,6 +11,7 @@ premultiplied alpha, grey, 10 and 12 bits, grids, rotation boxes, and EXIF
 and XMP orientations with and without them.
 """
 
+import importlib.metadata
 import os
 import random
 import tempfile
@@ -348,3 +349,16 @@ def test_a_damaged_file_opens_as_in_pillow_or_both_refuse_it(
         finally:
             os.unlink(path)
     assert outcomes
+
+
+def test_the_installed_wheel_carries_each_linked_librarys_licence():
+    """The wheel links these libraries, so it must carry their licences.
+    maturin leaves out a license-files pattern that matches nothing, without
+    an error, so this checks the package CI built and installed."""
+    files = {
+        f.name
+        for f in importlib.metadata.distribution("libpixlstash").files
+        if "/licenses/" in f.as_posix()
+    }
+    linked = {"libheif", "libde265", "libavif", "dav1d", "libyuv"}
+    assert {f"{name}.txt" for name in linked} <= files, files

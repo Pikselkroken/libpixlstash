@@ -5,6 +5,7 @@ as every file under tests/ is (see tests/LICENSE).
 """
 
 import hashlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,54 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
+
+# Each build job, the artifact folder its wheel goes to, and its platform tag.
+BUILDS = {
+    "linux_x86_64": ("linux-x86_64", "manylinux_2_28_x86_64"),
+    "linux_aarch64": ("linux-aarch64", "manylinux_2_28_aarch64"),
+    "macos_arm64": ("macos-arm64", "macosx_11_0_arm64"),
+    "windows_x86_64": ("windows-x86_64", "win_amd64"),
+}
+
+# The check verify and publish both run, word for word. Any change to it is a
+# change to what may reach PyPI, so it is made here as well, on purpose.
+CHECK_RUN = (
+    """\
+set -euo pipefail
+mkdir dist
+check() {
+  folder=$1 platform=$2 wheel=$3 sha=$4
+  expected="libpixlstash-${VERSION}-cp311-abi3-${platform}.whl"
+  if [ "$wheel" != "$expected" ]; then
+    echo "::error::${folder}: the build named ${wheel}, expected ${expected}" >&2
+    exit 1
+  fi
+  listing=$(ls -A "artifacts/${folder}")
+  if [ "$listing" != "$expected" ]; then
+    echo "::error::artifacts/${folder} holds something other than ${expected}: ${listing}" >&2
+    exit 1
+  fi
+  echo "${sha}  artifacts/${folder}/${expected}" | sha256sum -c -
+  mv "artifacts/${folder}/${expected}" dist/
+}
+"""
+    + "".join(
+        f'check {folder} {platform} "$WHEEL_{job.upper()}" "$SHA_{job.upper()}"\n'
+        for job, (folder, platform) in BUILDS.items()
+    )
+    + "ls -l dist\n"
+)
+
+CHECK_ENV = {"VERSION": "${{ needs.version.outputs.version }}"} | {
+    f"{env}_{job.upper()}": f"${{{{ needs.{job}.outputs.{output} }}}}"
+    for job in BUILDS
+    for env, output in (("WHEEL", "wheel"), ("SHA", "sha256"))
+}
+
+DOWNLOADS = [
+    {"name": f"wheel-{folder}", "path": f"artifacts/{folder}"}
+    for folder, _ in BUILDS.values()
+]
 
 
 def _hash_one_wheel(folder: Path) -> subprocess.CompletedProcess:
@@ -152,3 +201,83 @@ def test_release_trusts_no_cache_and_publishes_only_from_a_release_tag():
     assert workflow["jobs"]["publish"]["if"] == (
         "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
     )
+
+
+def test_verify_and_publish_check_exactly_the_hashed_wheels_and_publish_only_dist():
+    """The steps that decide what reaches PyPI, pinned whole: four downloads
+    by exact name, the check script and its env, and the PyPI action with no
+    options that could point it at another folder. Wrong if the check stops
+    failing on a bad hash or a stray file, takes a name from anywhere but the
+    build job's outputs, or more than dist/ is published."""
+    jobs = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))["jobs"]
+    for name in ("verify", "publish"):
+        steps = jobs[name]["steps"]
+        assert [s.get("with") for s in steps[:4]] == DOWNLOADS, name
+        assert all(
+            s["uses"].startswith("actions/download-artifact@")
+            and set(s) == {"uses", "with"}
+            for s in steps[:4]
+        ), name
+        check = steps[4]
+        assert check["env"] == CHECK_ENV, name
+        assert check["run"] == CHECK_RUN, name
+        assert set(check) == {"name", "env", "run"}, name
+    assert len(jobs["verify"]["steps"]) == 5
+    publish = jobs["publish"]["steps"]
+    assert len(publish) == 6
+    assert publish[5]["uses"].startswith("pypa/gh-action-pypi-publish@")
+    assert publish[5]["with"] == {"skip-existing": True}
+    assert set(publish[5]) == {"uses", "with"}
+
+
+def test_build_jobs_hand_on_the_hash_of_their_own_wheel():
+    jobs = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))["jobs"]
+    for job in BUILDS:
+        assert jobs[job]["outputs"] == {
+            "wheel": "${{ steps.hash.outputs.wheel }}",
+            "sha256": "${{ steps.hash.outputs.sha256 }}",
+        }, job
+        hashing = next(s for s in jobs[job]["steps"] if s.get("id") == "hash")
+        assert re.fullmatch(
+            r'python3? scripts/hash_one_wheel\.py dist >> "\$GITHUB_OUTPUT"',
+            hashing["run"].strip(),
+        ), job
+
+
+def test_the_tag_must_name_the_crates_version():
+    jobs = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))["jobs"]
+    run = next(s for s in jobs["version"]["steps"] if s.get("id") == "version")["run"]
+    lines = [line.strip() for line in run.splitlines()]
+    at = lines.index(
+        'if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v${version}" ]; then'
+    )
+    assert lines[at + 2 : at + 4] == ["exit 1", "fi"], lines[at:]
+    assert run.lstrip().startswith("set -euo pipefail")
+
+
+def test_only_publish_holds_a_token_and_only_tags_and_dispatch_start_a_run():
+    workflow = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))
+    # PyYAML reads the bare key `on` as True.
+    assert workflow[True] == {"push": {"tags": ["v*"]}, "workflow_dispatch": None}
+    assert workflow["permissions"] == {}
+    for name, job in workflow["jobs"].items():
+        allowed = {"id-token": "write"} if name == "publish" else {"contents": "read"}
+        assert job["permissions"] in ({}, allowed), (name, job["permissions"])
+
+
+def test_every_action_is_pinned_and_no_step_caches_or_installs_unhashed_tools():
+    """Wrong if an action is used by tag or comes from another owner, if a
+    step turns on a cache (setup-python's `cache`, a third-party cache), or if
+    a build job installs a tool not pinned by hash."""
+    workflow = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))
+    for name, job in workflow["jobs"].items():
+        for step in job["steps"]:
+            if "uses" in step:
+                assert re.fullmatch(
+                    r"(actions|pypa)/[\w.-]+@[0-9a-f]{40}", step["uses"]
+                ), (name, step["uses"])
+                assert "cache" not in step.get("with", {}), (name, step)
+            if name in BUILDS:
+                for line in step.get("run", "").splitlines():
+                    if "pip install" in line:
+                        assert "--require-hashes" in line, (name, line)

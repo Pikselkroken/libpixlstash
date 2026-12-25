@@ -25,7 +25,7 @@ Apple Silicon macOS and Windows x64, for Python 3.11 and later.
 
 | Function | Reproduces |
 |---|---|
-| `decode::decode` | `Image.open(...).convert("RGB")` for JPEG, PNG and WebP, plus the orientation PixlStash's `exif_transposed` turns by |
+| `decode::decode` | `Image.open(...).convert("RGB")` for JPEG, PNG, WebP, GIF, BMP and TIFF (and HEIC, HEIF and AVIF with the `native` feature), plus the orientation PixlStash's `exif_transposed` turns by |
 | `pillow::resize` | Pillow's `Image.resize` for `L`, `RGB` and `RGBA` images: box, bilinear, hamming, bicubic and Lanczos |
 | `pillow::resize_nearest` | Pillow's nearest neighbour, which it also uses for every `P` and `1` image |
 | `opencv::resize_area` | `cv2.resize` with `INTER_AREA`, on all three of OpenCV's paths |
@@ -239,8 +239,8 @@ picture before its model runs. The task keeps its model; only the picture
 work moves here, off the GIL.
 
 - `clip_prepare_files(paths, workers, cancel)`, for the image embedding
-  task: CLIP's input and the dHash, from the picture as stored (the task
-  does not turn it upright). The dHash is the task's: Pillow's
+  task: CLIP's input and the dHash, from the picture turned upright as it
+  is shown. The dHash is the task's: Pillow's
   `convert("L")`, a LANCZOS resize to 9 by 8, and 16 hex digits. It gives
   the inputs, the hashes, and for each picture that failed its exception:
   `OSError` with its `errno` for a file that cannot be read, `MemoryError`,
@@ -262,7 +262,7 @@ picture's file to a model's answer the way a PixlStash task does:
 
 - `chain::ClipImage`, from Python `ClipImageModel`: the image-embedding task.
   It reads the file, decodes it as stored (the task does not turn it
-  upright), preprocesses it, runs the CLIP visual model and scales the vector
+  upright; `upright=True` does), preprocesses it, runs the CLIP visual model and scales the vector
   to unit length. `embed_files` takes a list of paths and gives the vectors
   and, for each picture that failed, its exception: `OSError` for a file
   that cannot be read, `ValueError` for one that does not decode,
@@ -351,8 +351,8 @@ python -m pytest tests                        # the parity and chain tests
 python benches/bench_preprocess.py
 ```
 
-`native/build.py` needs cmake, ninja, meson, nasm (on x86-64), git and a C++
-compiler. The Python module (`--features python`, the default for `maturin`)
+`native/build.py` needs the tools listed under the `native` feature below.
+The Python module (`--features python`, the default for `maturin`)
 links the C libraries for HEIC, HEIF and AVIF; the plain `cargo test` does
 not. `cargo test --features native` runs the Rust tests with them.
 
@@ -399,10 +399,12 @@ sources' notices (MIT-CMU, and OpenCV's BSD-style licence and Apache-2.0).
 A built wheel also contains libheif and libde265 (LGPL-3.0-or-later), libavif
 and dav1d (BSD-2-Clause), libyuv (BSD-3-Clause) and the Rust crates it
 compiles in. So the wheel as a whole is under those licences too. Every notice
-is in `THIRD_PARTY_NOTICES.md`, which ships in the wheel. ONNX Runtime is not
+is in `THIRD_PARTY_NOTICES.md`, and the wheel carries it and each C library's
+own licence text (libheif's and libde265's include the GPL-3.0 the LGPL builds
+on). ONNX Runtime is not
 in the wheel: the model runners load the library the `onnxruntime` package
 installs.
 
-The tests and benches (`tests/`, `benches/`) are GPL-3.0 (`tests/LICENSE`):
+The tests and benches (`tests/`, `benches/`) are GPL-3.0 (`tests/LICENSE`, `benches/LICENSE`):
 they hold code copied from PixlStash, which is GPL-3.0. They are not part of
 the library or the wheel.
