@@ -7,9 +7,12 @@ name = "libpixlstash"
 description = "PixlStash's image and ML preprocessing, byte for byte as Pillow and OpenCV do it"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "GPL-3.0-only"
-# The wheel links libheif, libde265, libavif, dav1d and libyuv statically;
-# their licences are in the notices.
+# The crate is Apache-2.0, with ports under MIT-CMU (Pillow) and BSD-3-Clause
+# (OpenCV). The wheel also links libheif and libde265 (LGPL-3.0-or-later),
+# libavif and dav1d (BSD-2-Clause) and libyuv (BSD-3-Clause) statically, and
+# compiles in Rust crates under ISC, BSD-2-Clause and MIT. Their notices are in
+# THIRD_PARTY_NOTICES.md.
+license = "Apache-2.0 AND MIT-CMU AND BSD-3-Clause AND BSD-2-Clause AND LGPL-3.0-or-later AND ISC AND MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [
     { name = "Gaute Lindkvist", email="lindkvis@gmail.com" }
@@ -27,8 +30,8 @@ dynamic = ["version"]
 
 [project.urls]
 Homepage = "https://pikselkroken.github.io/pixlstash"
-Repository = "https://github.com/pikselkroken/pixlstash"
-"Bug Tracker" = "https://github.com/pikselkroken/pixlstash/issues"
+Repository = "https://github.com/pikselkroken/libpixlstash"
+"Bug Tracker" = "https://github.com/pikselkroken/libpixlstash/issues"
 
 [tool.maturin]
 features = ["python"]

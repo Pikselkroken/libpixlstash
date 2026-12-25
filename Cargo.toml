@@ -3,9 +3,9 @@ name = "libpixlstash"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
-license = "GPL-3.0-only"
+license = "Apache-2.0 AND MIT-CMU AND BSD-3-Clause"
 description = "PixlStash's image and ML preprocessing, byte for byte as Pillow and OpenCV do it"
-repository = "https://github.com/pikselkroken/pixlstash"
+repository = "https://github.com/pikselkroken/libpixlstash"
 publish = false
 
 [lib]

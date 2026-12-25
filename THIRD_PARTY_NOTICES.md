@@ -1,9 +1,9 @@
 # Third-party notices
 
-libpixlstash is GPL-3.0-only, as PixlStash is. Parts of it are ports of code
-from the projects below. Each port keeps its source's notice, and the licence
-of each source is reproduced here as that licence requires. All three licences
-allow the code to be used in a GPL-3.0 work.
+libpixlstash is Apache-2.0 (`LICENSE`). Parts of it are ports of code from
+the projects below. Each port keeps its source's notice, and the licence of
+each source is reproduced here as that licence requires. All of them are
+permissive.
 
 The module also links five C and C++ libraries, built from source by
 `native/build.py` (see "Native libraries" below).
@@ -33,9 +33,123 @@ must carry those files.
 | dav1d | 1.5.3 | BSD-2-Clause | AV1, inside AVIF |
 | libyuv | the commit libavif 1.4.2 pins | BSD-3-Clause | AVIF colour conversion |
 
-LGPL-3.0 lets these libraries be linked into a GPL-3.0 work. The whole module
-is GPL-3.0 and its source is public, with `build.py` to rebuild it, so a user
-can relink it against a changed libheif or libde265, as the LGPL asks.
+A built wheel holds libheif and libde265, so the wheel as a whole carries
+their LGPL-3.0-or-later as well as this crate's Apache-2.0. The source of the
+module is public, with `build.py` to rebuild it, so a user can relink it
+against a changed libheif or libde265, as the LGPL asks. A Rust program that
+leaves the `native` feature off links neither.
+
+## Rust crates in the wheel
+
+The Python module compiles these crates in, at the versions `Cargo.lock`
+pins. Crates used only at build time (the proc-macro crates) are not in it.
+
+| Crates | Licence used |
+|---|---|
+| adler2, bitflags, cfg-if, crc32fast, fdeflate, flate2, image-webp (Pikselkroken fork), libc, matrixmultiply, miniz_oxide, ndarray, num-complex, num-integer, num-traits, once_cell, ort, ort-sys, png, pyo3, pyo3-ffi, quick-error, rawpointer, rustc-hash, smallvec, zune-core, zune-jpeg | Apache-2.0, one of the licences each offers; its text is `LICENSE` |
+| libloading | ISC, below |
+| numpy (the Rust crate) | BSD-2-Clause, below |
+| simd-adler32 | MIT, below |
+| byteorder-lite | MIT, one of the licences it offers, below |
+
+### libloading 0.9.1
+
+```
+Copyright © 2015, Simonas Kazlauskas
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+fee is hereby granted, provided that the above copyright notice and this permission notice appear
+in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+```
+
+### numpy 0.30.0
+
+```
+BSD 2-Clause License
+
+Copyright (c) 2017, Toshiki Teramura
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### simd-adler32 0.3.10
+
+```
+MIT License
+
+Copyright (c) [2021] [Marvin Countryman]
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### byteorder-lite 0.1.0
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
 
 ## Pillow
 
