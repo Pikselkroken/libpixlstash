@@ -2,7 +2,7 @@
 
 Run after building the module into the environment, from the repository root::
 
-    python libpixlstash/benches/bench_preprocess.py
+    python benches/bench_preprocess.py
 
 The first table times one picture at a time, best of several runs, so the
 figures compare the code rather than the machine's load. OpenCV uses its own
@@ -20,6 +20,7 @@ shown on its own line.
 """
 
 import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -28,8 +29,12 @@ import libpixlstash
 import numpy as np
 from PIL import Image
 
-from pixlstash.image_loading_dataset_prepper import ImageLoadingDatasetPrepper
-from pixlstash.tagger_plugins.clip_service import preprocess_image as clip_preprocess_py
+# The Python reference lives with the tests (GPL-3.0, as this file is).
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests")
+)
+from reference import clip_preprocess as clip_preprocess_py  # noqa: E402
+from reference import wd14_preprocess  # noqa: E402
 
 SIZES = {
     "camera 4000x3000": (3000, 4000),
@@ -58,9 +63,9 @@ def main() -> None:
         pixels = np.asarray(picture)
         cv2.setNumThreads(-1)
         clip_py = best(clip_preprocess_py, picture)
-        wd14_py = best(ImageLoadingDatasetPrepper.preprocess_image, picture)
+        wd14_py = best(wd14_preprocess, picture)
         cv2.setNumThreads(1)
-        wd14_py_1 = best(ImageLoadingDatasetPrepper.preprocess_image, picture)
+        wd14_py_1 = best(wd14_preprocess, picture)
         cv2.setNumThreads(-1)
         clip_rs = best(libpixlstash.clip_preprocess, pixels)
         wd14_rs = best(libpixlstash.wd14_preprocess, pixels)
@@ -103,7 +108,7 @@ def throughput(rng) -> None:
             ),
             (
                 "WD14",
-                ImageLoadingDatasetPrepper.preprocess_image,
+                wd14_preprocess,
                 libpixlstash.wd14_preprocess,
                 libpixlstash.wd14_preprocess_batch,
             ),

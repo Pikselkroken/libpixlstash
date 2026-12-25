@@ -1,8 +1,9 @@
 """Time the CLIP and WD14 chains in Rust against the Python task paths.
 
-Run after building the module into the environment, from the repository root::
+It times PixlStash's own services, so it needs PixlStash installed as well
+as this module (``pip install pixlstash``). Run from the repository root::
 
-    python libpixlstash/benches/bench_chain.py
+    python benches/bench_chain.py
 
 Both sides read the same JPEG files and run the same model on the CPU with
 ONNX Runtime, so the difference is decoding and preprocessing, and how the

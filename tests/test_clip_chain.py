@@ -3,7 +3,8 @@
 ``ClipImageModel.embed_files`` reads, decodes, preprocesses and runs the
 CLIP visual model with ONNX Runtime, all in Rust. Here it is checked against
 open_clip's own reference vectors and against the Python task path
-(``Image.open(path).convert("RGB")`` and ``ClipService``) on the same files.
+(``Image.open(path).convert("RGB")`` and PixlStash's ``ClipService``,
+as ``reference.ClipReference``) on the same files.
 Vectors from ONNX Runtime are compared within 1e-5, as the backend's own
 CLIP tests compare them.
 
@@ -22,42 +23,30 @@ import pytest
 from onnx import TensorProto, helper
 from PIL import Image
 
-from pixlstash.tagger_plugins.clip_service import (
-    CLIP_ONNX_REPO,
-    CLIP_ONNX_REVISION,
+from chain_support import onnxruntime_library, sample_files
+from reference import (
     CLIP_TEXTUAL_FILE,
     CLIP_VISUAL_FILE,
-    ClipService,
+    ClipReference,
+    clip_file,
+    clip_reference_images,
+    exif_transposed,
 )
-from pixlstash.utils.image_processing.orientation import exif_transposed
-from pixlstash.utils.model_utils import hub_files_local_first
-from tests.test_clip_text_embedding_similarity import clip_reference_images
 
-from chain_support import onnxruntime_library, sample_files
-
-REFERENCE = (
-    Path(__file__).resolve().parents[2]
-    / "tests"
-    / "regression"
-    / "clip_reference_vectors.json"
-)
+REFERENCE = Path(__file__).resolve().parent / "data" / "clip_reference_vectors.json"
 TOLERANCE = 1e-5
 
 
 @pytest.fixture(scope="module")
 def model() -> libpixlstash.ClipImageModel:
     libpixlstash.load_onnxruntime(onnxruntime_library())
-    (visual,) = hub_files_local_first(
-        CLIP_ONNX_REPO, [CLIP_VISUAL_FILE], CLIP_ONNX_REVISION
-    )
+    visual = clip_file(CLIP_VISUAL_FILE)
     return libpixlstash.ClipImageModel(visual)
 
 
 @pytest.fixture(scope="module")
-def python_clip() -> ClipService:
-    service = ClipService("cpu")
-    service.ensure_ready()
-    return service
+def python_clip() -> ClipReference:
+    return ClipReference()
 
 
 def test_reference_pictures_give_open_clips_vectors(model, tmp_path):
@@ -129,9 +118,7 @@ def test_an_empty_list_gives_an_empty_array(model):
 
 
 def test_a_model_with_another_input_is_refused(model):
-    (textual,) = hub_files_local_first(
-        CLIP_ONNX_REPO, [CLIP_TEXTUAL_FILE], CLIP_ONNX_REVISION
-    )
+    textual = clip_file(CLIP_TEXTUAL_FILE)
     with pytest.raises(RuntimeError, match="not a float32 tensor|not a 1 x 3"):
         libpixlstash.ClipImageModel(textual)
 
@@ -212,8 +199,6 @@ def test_onnxruntime_is_loaded_from_an_absolute_path_and_only_once(model):
 def test_zero_threads_or_workers_are_value_errors(model, tmp_path):
     with pytest.raises(ValueError):
         model.embed_files([tmp_path / "x.jpg"], workers=0)
-    (visual,) = hub_files_local_first(
-        CLIP_ONNX_REPO, [CLIP_VISUAL_FILE], CLIP_ONNX_REVISION
-    )
+    visual = clip_file(CLIP_VISUAL_FILE)
     with pytest.raises(ValueError):
         libpixlstash.ClipImageModel(visual, threads=0)

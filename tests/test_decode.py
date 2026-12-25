@@ -26,7 +26,7 @@ import numpy as np
 import pytest
 from PIL import Image, PngImagePlugin
 
-from pixlstash.utils.image_processing.orientation import exif_transposed
+from reference import exif_transposed
 
 
 def _photo(rng: np.random.Generator, r: random.Random, width: int, height: int):

@@ -9,63 +9,40 @@ The model is the one the backend downloads to its own model folder; the ONNX
 Runtime library is the ``onnxruntime`` package's own copy.
 """
 
-import os
-
 import libpixlstash
 import numpy as np
 import pytest
-from platformdirs import user_data_dir
 
 from chain_support import onnxruntime_library, sample_files
-from pixlstash.image_loading_dataset_prepper import ImageLoadingDatasetPrepper
-from pixlstash.tagger_plugins.wd14 import WD14_CSV_FILE, WD14Service
+from reference import Wd14Reference
 
 TOLERANCE = 1e-5
 
 
 @pytest.fixture(scope="module")
-def python_wd14() -> WD14Service:
+def python_wd14() -> Wd14Reference:
     """The backend's tagger, one picture per run so its probabilities come
     from the same batch size as the chain's."""
-    service = WD14Service(
-        "cpu",
-        os.path.join(user_data_dir("pixlstash"), "downloaded_models"),
-        batch_size_fn=lambda: 1,
-    )
-    if service.needs_download():
-        service.download()
-    service.init()
-    return service
+    return Wd14Reference()
 
 
 @pytest.fixture(scope="module")
 def model(python_wd14) -> libpixlstash.Wd14Model:
     libpixlstash.load_onnxruntime(onnxruntime_library())
-    folder = python_wd14._model_location
-    return libpixlstash.Wd14Model(
-        os.path.join(folder, "model.onnx"), os.path.join(folder, WD14_CSV_FILE)
-    )
-
-
-def _python_probabilities(service: WD14Service, path) -> np.ndarray:
-    """The general tags' probabilities as ``_run_batch`` reads them."""
-    image, _ = ImageLoadingDatasetPrepper([path])[0]
-    probabilities = service._ort_sess.run(None, {service._input_name: image[None]})
-    general = len(service._general_tags)
-    return probabilities[0][0][4 : 4 + general]
+    return libpixlstash.Wd14Model(python_wd14.model_path, python_wd14.csv_path)
 
 
 def test_the_general_tags_are_the_services(model, python_wd14):
-    assert model.general_tags == python_wd14._general_tags
+    assert model.general_tags == python_wd14.general_tags
 
 
 def test_files_give_the_python_task_paths_probabilities(model, python_wd14, tmp_path):
     paths = sample_files(tmp_path)
     probabilities, errors = model.probabilities(paths)
     assert errors == {}
-    assert probabilities.shape == (len(paths), len(python_wd14._general_tags))
+    assert probabilities.shape == (len(paths), len(python_wd14.general_tags))
     for path, got in zip(paths, probabilities):
-        want = _python_probabilities(python_wd14, path)
+        want = python_wd14.probabilities(path)
         np.testing.assert_allclose(got, want, atol=TOLERANCE, rtol=0, err_msg=path.name)
 
 
@@ -77,11 +54,7 @@ def test_files_give_the_tags_the_service_stores(
     tag itself: the owner's undesired tags are dropped above every tagger.
     A low threshold gives each picture many tags to order."""
     paths = sample_files(tmp_path)
-    python_wd14.set_threshold(threshold)
-    try:
-        expected = python_wd14.tag_images(paths)
-    finally:
-        python_wd14.set_threshold(0.85)
+    expected = python_wd14.tag_images(paths, threshold)
     tags, errors = model.tag_files(paths, threshold=threshold)
     assert errors == {}
     for path, got in zip(paths, tags):
@@ -144,9 +117,7 @@ def test_a_tag_file_with_another_header_is_refused(model, python_wd14, tmp_path)
     tags = tmp_path / "tags.csv"
     tags.write_text("id,name,category\n1,a,0\n")
     with pytest.raises(RuntimeError, match="header"):
-        libpixlstash.Wd14Model(
-            os.path.join(python_wd14._model_location, "model.onnx"), tags
-        )
+        libpixlstash.Wd14Model(python_wd14.model_path, tags)
 
 
 def test_a_tag_file_over_16_mib_is_refused(model, python_wd14, tmp_path):
@@ -155,9 +126,7 @@ def test_a_tag_file_over_16_mib_is_refused(model, python_wd14, tmp_path):
     tags = tmp_path / "tags.csv"
     tags.write_text("tag_id,name,category\n" + "\n" * (16 << 20))
     with pytest.raises(RuntimeError, match="larger than"):
-        libpixlstash.Wd14Model(
-            os.path.join(python_wd14._model_location, "model.onnx"), tags
-        )
+        libpixlstash.Wd14Model(python_wd14.model_path, tags)
 
 
 def test_the_threshold_must_be_given(model, tmp_path):

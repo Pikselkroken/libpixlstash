@@ -12,7 +12,7 @@ below.
 Run after building the module into the environment::
 
     cd libpixlstash && maturin develop --release
-    python -m pytest libpixlstash/tests
+    python -m pytest tests
 """
 
 import subprocess
@@ -24,9 +24,8 @@ import numpy as np
 import pytest
 from PIL import Image, ImageOps
 
-from pixlstash.image_loading_dataset_prepper import ImageLoadingDatasetPrepper
-from pixlstash.tagger_plugins.clip_service import preprocess_image as clip_preprocess_py
-from tests.test_clip_text_embedding_similarity import clip_reference_images
+from reference import clip_preprocess as clip_preprocess_py
+from reference import clip_reference_images, wd14_preprocess
 
 PILLOW_FILTERS = {
     "nearest": Image.Resampling.NEAREST,
@@ -219,7 +218,7 @@ def test_clip_matches_python_for_odd_sizes_and_modes(size, mode):
 def test_wd14_matches_python(size):
     width, height = size
     for name, pixels in _pictures(height, width, 3).items():
-        want = ImageLoadingDatasetPrepper.preprocess_image(Image.fromarray(pixels))
+        want = wd14_preprocess(Image.fromarray(pixels))
         got = libpixlstash.wd14_preprocess(pixels)
         assert got.dtype == np.float32
         np.testing.assert_array_equal(got, want, err_msg=name)
@@ -305,9 +304,7 @@ def test_wd14_batch_is_each_picture_in_order(threads):
     )
     assert batch.shape == (len(pictures), 448, 448, 3)
     for i, picture in enumerate(pictures):
-        np.testing.assert_array_equal(
-            batch[i], ImageLoadingDatasetPrepper.preprocess_image(picture)
-        )
+        np.testing.assert_array_equal(batch[i], wd14_preprocess(picture))
 
 
 def test_an_empty_batch_is_an_empty_array():
@@ -424,7 +421,7 @@ def test_every_way_of_handing_over_pixels_gives_the_same_bytes(backing):
     )
     np.testing.assert_array_equal(
         libpixlstash.wd14_preprocess(given),
-        ImageLoadingDatasetPrepper.preprocess_image(picture),
+        wd14_preprocess(picture),
     )
     batch = libpixlstash.wd14_preprocess_batch([given, given], size=64, threads=2)
     np.testing.assert_array_equal(batch[1], libpixlstash.wd14_preprocess(pixels, 64))

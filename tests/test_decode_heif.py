@@ -21,7 +21,7 @@ import pillow_heif
 import pytest
 from PIL import Image
 
-from pixlstash.utils.image_processing.orientation import exif_transposed
+from reference import exif_transposed
 
 pillow_heif.register_heif_opener()
 
