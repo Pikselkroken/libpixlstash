@@ -25,8 +25,8 @@
 //! plain C++ is what is ported. On aarch64 the compilers contract
 //! `a * b + c` written in one C++ expression into a fused multiply-add, so
 //! [`madd`] fuses there. That covers the horizontal sums and the scalar tail
-//! of the vertical sum. The rest of the vertical sum is NEON `v_add(v_mul())`,
-//! separate intrinsics that are never fused; see [`vector_part`].
+//! of the vertical sum. The rest of the vertical sum is NEON
+//! `v_add(v_mul())`, which [`vector_madd`] reproduces.
 
 use crate::image::{Image, ImageError, ImageView, Rows, check_size};
 
@@ -55,6 +55,22 @@ fn madd(a: f32, b: f32, c: f32) -> f32 {
         a.mul_add(b, c)
     }
     #[cfg(not(target_arch = "aarch64"))]
+    {
+        a * b + c
+    }
+}
+
+/// The vector part of OpenCV's vertical sum, `v_add(sum, v_mul(beta, buf))`.
+/// GCC's `arm_neon.h` writes those intrinsics as plain vector `*` and `+`,
+/// and its default `-ffp-contract=fast` fuses them, so OpenCV's Linux aarch64
+/// build fuses here. Apple's clang keeps the intrinsics apart.
+#[inline(always)]
+fn vector_madd(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
     {
         a * b + c
     }
@@ -314,7 +330,7 @@ fn area<R: Rows>(src: &R, width: usize, height: usize, scale_x: f64, scale_y: f6
         } else {
             let split = vector_part(dw);
             for (s, &b) in sum[..split].iter_mut().zip(&buf) {
-                *s += beta * b;
+                *s = vector_madd(beta, b, *s);
             }
             for (s, &b) in sum[split..].iter_mut().zip(&buf[split..]) {
                 *s = madd(beta, b, *s);
