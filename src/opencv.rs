@@ -22,10 +22,11 @@
 //!
 //! OpenCV's SIMD and IPP code give the same bytes as its plain C++ for these
 //! paths on x86-64 (checked against `cv2` with both switched off), so the
-//! plain C++ is what is ported. On aarch64 the float path's two weighted sums
-//! are fused multiply-adds in OpenCV's build (its NEON `v_fma`, and the
-//! compilers' default contraction of `a * b + c`), so [`madd`] fuses them
-//! there too.
+//! plain C++ is what is ported. On aarch64 the compilers contract
+//! `a * b + c` written in one C++ expression into a fused multiply-add, so
+//! [`madd`] fuses there. That covers the horizontal sums and the scalar tail
+//! of the vertical sum. The rest of the vertical sum is NEON `v_add(v_mul())`,
+//! separate intrinsics that are never fused; see [`vector_part`].
 
 use crate::image::{Image, ImageError, ImageView, Rows, check_size};
 
@@ -57,6 +58,13 @@ fn madd(a: f32, b: f32, c: f32) -> f32 {
     {
         a * b + c
     }
+}
+
+/// How many leading values of a row of `n` OpenCV's `inter_area::muladd`
+/// sums with 4-lane vectors: its loop runs while `dx + 4 < n`, so the scalar
+/// tail always holds the last 1 to 4 values.
+fn vector_part(n: usize) -> usize {
+    n.saturating_sub(1) / 4 * 4
 }
 
 /// `saturate_cast<uchar>(float)`: round half to even, then clip.
@@ -304,7 +312,11 @@ fn area<R: Rows>(src: &R, width: usize, height: usize, scale_x: f64, scale_y: f6
             }
             prev_dy = entry.di;
         } else {
-            for (s, &b) in sum.iter_mut().zip(&buf) {
+            let split = vector_part(dw);
+            for (s, &b) in sum[..split].iter_mut().zip(&buf) {
+                *s += beta * b;
+            }
+            for (s, &b) in sum[split..].iter_mut().zip(&buf[split..]) {
                 *s = madd(beta, b, *s);
             }
         }
@@ -452,6 +464,13 @@ mod tests {
                 &[want],
                 "sum {sum}"
             );
+        }
+    }
+
+    #[test]
+    fn the_vector_loop_leaves_one_to_four_values_to_the_tail() {
+        for (n, split) in [(1, 0), (4, 0), (5, 4), (8, 4), (9, 8), (1792, 1788)] {
+            assert_eq!(vector_part(n), split, "n = {n}");
         }
     }
 
