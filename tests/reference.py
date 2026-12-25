@@ -189,6 +189,8 @@ def clip_reference_images() -> dict:
 # --- WD14: pixlstash/image_loading_dataset_prepper.py and wd14.py -----------
 
 WD14_HF_REPO = "SmilingWolf/wd-convnext-tagger-v3"
+#: Pinned as CLIP is, so every run compares the same model.
+WD14_REVISION = "d39e46de298d27340111b64965e20b8185c407e6"
 WD14_CSV_FILE = "selected_tags.csv"
 WD14_IMAGE_SIZE = 448
 
@@ -228,8 +230,12 @@ class Wd14Reference:
         # Local import: onnxruntime is only needed by the chain tests.
         import onnxruntime as ort
 
-        self.model_path = hf_hub_download(WD14_HF_REPO, "model.onnx")
-        self.csv_path = hf_hub_download(WD14_HF_REPO, WD14_CSV_FILE)
+        self.model_path = hf_hub_download(
+            WD14_HF_REPO, "model.onnx", revision=WD14_REVISION
+        )
+        self.csv_path = hf_hub_download(
+            WD14_HF_REPO, WD14_CSV_FILE, revision=WD14_REVISION
+        )
         self._session = ort.InferenceSession(
             self.model_path, providers=["CPUExecutionProvider"]
         )

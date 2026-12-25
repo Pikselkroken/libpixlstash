@@ -251,9 +251,9 @@ jobs:
 
   # Each wheel on a machine that did not build it: first alone in a clean venv,
   # as `pip install libpixlstash` gets it, then the parity suite against Pillow
-  # and the backend's own Python. The Linux wheels run on Ubuntu 22.04, an
-  # older system than the runners that built them. The macOS leg has no model
-  # cache (the cache holds Linux and Windows entries), so it downloads models.
+  # and the Python PixlStash used (tests/reference.py). The Linux wheels run on
+  # Ubuntu 22.04, an older system than the runners that built them. No leg
+  # restores a cache: each downloads its models.
   test:
     name: test (${{ matrix.wheel }})
     needs: [linux_x86_64, linux_aarch64, macos_arm64, windows_x86_64]
@@ -311,7 +311,7 @@ jobs:
 
   # The same check as publish, without its token or environment, on every run:
   # a wrong file name or hash shows up on a dispatch run, before a tag.
-  # Its check step must stay identical to publish's (tests/test_ci_shards.py).
+  # Its check step must stay identical to publish's (tests/test_release_workflow.py).
   verify:
     name: check the wheels against the build jobs
     needs: [version, linux_x86_64, linux_aarch64, macos_arm64, windows_x86_64]

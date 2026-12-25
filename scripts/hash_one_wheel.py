@@ -5,7 +5,7 @@ Usage::
     python scripts/hash_one_wheel.py <folder> >> "$GITHUB_OUTPUT"
 
 Prints ``wheel=<file name>`` and ``sha256=<hex digest>``, the outputs each
-build job in ``libpixlstash-wheels.yml`` hands to the publish job. The publish
+build job in ``release.yml`` hands to the publish job. The publish
 job takes only files that match them, so an artifact another job uploaded or
 replaced cannot be published.
 

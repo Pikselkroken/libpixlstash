@@ -131,3 +131,19 @@ def test_verify_job_runs_the_publish_check_without_its_power():
         if s.get("uses", "").startswith("actions/download-artifact@")
     ]
     assert "verify" in publish["needs"]
+
+
+def test_release_trusts_no_cache_and_publishes_only_from_a_release_tag():
+    """Every wheel comes from the tagged tree and pinned tools alone. Wrong if a
+    step restores a cache or runs a local action (the wheel action restores
+    one), or if publishing can start from anything but a ``v*`` tag."""
+    workflow = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))
+    for name, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            uses = step.get("uses", "")
+            assert not uses.startswith(("actions/cache", "./")), (name, uses)
+    # PyYAML reads the bare key `on` as True.
+    assert workflow[True]["push"] == {"tags": ["v*"]}
+    assert workflow["jobs"]["publish"]["if"] == (
+        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+    )
