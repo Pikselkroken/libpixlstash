@@ -542,16 +542,21 @@ def test_read_refuses_a_named_pipe_without_waiting_on_it(tmp_path):
 
 
 _DECODE_WITH_A_LIMIT = """
-import resource, sys
+import re, resource, sys
 import numpy  # loaded already in the server
-limit = int(sys.argv[2]) << 20
+with open("/proc/self/status") as f:
+    held = int(re.search(r"VmSize:\s+(\d+)", f.read()).group(1)) << 10
+# A budget on top of what the interpreter and numpy hold already, which is
+# about 90 MB on x86-64 and more on aarch64.
+limit = held + (int(sys.argv[2]) << 20)
 resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 import libpixlstash
 try:
     image, _ = libpixlstash.read(sys.argv[1], upright=sys.argv[3] == "upright")
-    print("decoded", image.shape)
+    print("decoded", image.shape, end="")
 except (MemoryError, ValueError) as e:
-    print(type(e).__name__, e)
+    print(type(e).__name__, e, end="")
+print(f" (held {held >> 20} MB before the budget)")
 """
 
 
@@ -796,7 +801,7 @@ def test_a_small_webp_decodes_with_little_memory_left(tmp_path, lossless):
     path = tmp_path / "small.webp"
     Image.new("RGB", (10, 7), (120, 60, 200)).save(path, lossless=lossless)
     result = subprocess.run(
-        [sys.executable, "-c", _DECODE_WITH_A_LIMIT, str(path), "120", "as-stored"],
+        [sys.executable, "-c", _DECODE_WITH_A_LIMIT, str(path), "30", "as-stored"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -832,7 +837,7 @@ def test_huffman_tables_stay_within_the_webp_memory_limit(
         )
     )
     result = subprocess.run(
-        [sys.executable, "-c", _DECODE_WITH_A_LIMIT, str(path), "300", "as-stored"],
+        [sys.executable, "-c", _DECODE_WITH_A_LIMIT, str(path), "210", "as-stored"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -873,23 +878,23 @@ def large_pictures(tmp_path_factory):
 @pytest.mark.parametrize(
     "name, mebibytes, upright, outcome",
     [
-        ("baseline.jpg", 400, False, "MemoryError"),
-        ("baseline.jpg", 600, False, "decoded"),
-        ("turned.jpg", 600, True, "MemoryError"),
-        ("turned.jpg", 1024, True, "decoded"),
-        ("progressive.jpg", 768, False, "MemoryError out of memory: a progressive"),
-        ("progressive.jpg", 1536, False, "decoded"),
-        ("lossy.webp", 600, False, "MemoryError out of memory: the WebP"),
-        ("lossy.webp", 1024, False, "decoded"),
-        ("lossless.webp", 1024, False, "MemoryError out of memory: the WebP"),
-        ("lossless.webp", 1536, False, "decoded"),
-        ("lossy-alpha.webp", 1100, False, "MemoryError out of memory: the WebP"),
-        ("lossy-alpha.webp", 1600, False, "decoded"),
-        ("vp8-frame.webp", 400, False, "ValueError"),
-        ("vp8-frame-past-the-end.webp", 400, False, "ValueError"),
-        ("vp8-animation-frame-past-the-end.webp", 400, False, "ValueError"),
-        ("multi-scan.jpg", 1100, False, "MemoryError out of memory: a multi-scan"),
-        ("multi-scan.jpg", 1800, False, "decoded"),
+        ("baseline.jpg", 310, False, "MemoryError"),
+        ("baseline.jpg", 510, False, "decoded"),
+        ("turned.jpg", 510, True, "MemoryError"),
+        ("turned.jpg", 934, True, "decoded"),
+        ("progressive.jpg", 678, False, "MemoryError out of memory: a progressive"),
+        ("progressive.jpg", 1446, False, "decoded"),
+        ("lossy.webp", 510, False, "MemoryError out of memory: the WebP"),
+        ("lossy.webp", 934, False, "decoded"),
+        ("lossless.webp", 934, False, "MemoryError out of memory: the WebP"),
+        ("lossless.webp", 1446, False, "decoded"),
+        ("lossy-alpha.webp", 1010, False, "MemoryError out of memory: the WebP"),
+        ("lossy-alpha.webp", 1510, False, "decoded"),
+        ("vp8-frame.webp", 310, False, "ValueError"),
+        ("vp8-frame-past-the-end.webp", 310, False, "ValueError"),
+        ("vp8-animation-frame-past-the-end.webp", 310, False, "ValueError"),
+        ("multi-scan.jpg", 1010, False, "MemoryError out of memory: a multi-scan"),
+        ("multi-scan.jpg", 1710, False, "decoded"),
     ],
     ids=[
         "jpeg-pixels",
@@ -938,10 +943,14 @@ def test_a_picture_too_large_for_the_memory_left_is_a_memory_error(
 
 
 _FOUR_THREADS_WITH_A_LIMIT = """
-import resource, sys
+import re, resource, sys
 from concurrent.futures import ThreadPoolExecutor
 import numpy  # loaded already in the server
-limit = int(sys.argv[2]) << 20
+with open("/proc/self/status") as f:
+    held = int(re.search(r"VmSize:\s+(\d+)", f.read()).group(1)) << 10
+# A budget on top of what the interpreter and numpy hold already, which is
+# about 90 MB on x86-64 and more on aarch64.
+limit = held + (int(sys.argv[2]) << 20)
 resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 import libpixlstash
 
@@ -970,7 +979,7 @@ def test_large_pictures_decoded_at_once_are_checked_one_at_a_time(large_pictures
                 "-c",
                 _FOUR_THREADS_WITH_A_LIMIT,
                 str(large_pictures / "progressive.jpg"),
-                "1450",
+                "1360",
             ],
             capture_output=True,
             text=True,
