@@ -167,6 +167,61 @@ impl Model {
         &self.input_shape
     }
 
+    /// The most inputs one run takes: the first dimension of the input, or
+    /// `None` when the model leaves it open.
+    pub fn max_batch(&self) -> Option<usize> {
+        match self.input_shape.first() {
+            Some(&n) if n > 0 => usize::try_from(n).ok(),
+            _ => None,
+        }
+    }
+
+    /// Run the model once on all of `inputs`, each of `shape`, stacked along
+    /// a new first dimension, and give each input's share of the first
+    /// output.
+    ///
+    /// # Errors
+    ///
+    /// An input that does not match `shape`, an output that does not split
+    /// evenly, or a failed run.
+    pub fn run_batch(
+        &self,
+        shape: &[usize],
+        inputs: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>, ModelError> {
+        let n = inputs.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let size: usize = shape.iter().product();
+        if let Some(bad) = inputs.iter().position(|input| input.len() != size) {
+            return Err(ModelError::new(format!(
+                "input {bad} has {} values, not {size} for {shape:?}",
+                inputs[bad].len()
+            )));
+        }
+        let mut stacked = Vec::new();
+        stacked
+            .try_reserve_exact(n * size)
+            .map_err(|e| ModelError::new(format!("a batch of {n} inputs of {size} values: {e}")))?;
+        for input in inputs {
+            stacked.extend_from_slice(input);
+        }
+        let mut batch_shape = vec![n];
+        batch_shape.extend_from_slice(shape);
+        let output = self.run(&batch_shape, stacked)?;
+        if output.len() % n != 0 {
+            return Err(ModelError::new(format!(
+                "the model gave {} values for {n} inputs",
+                output.len()
+            )));
+        }
+        Ok(output
+            .chunks_exact(output.len() / n)
+            .map(<[f32]>::to_vec)
+            .collect())
+    }
+
     /// Run the model on one input of `shape`, and give its first output.
     ///
     /// # Errors

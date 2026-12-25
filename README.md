@@ -275,6 +275,15 @@ picture's file to a model's answer the way a PixlStash task does:
   with Python's CSV rules. `tag_files` gives the tags; `probabilities` gives the numbers.
   The threshold is compared in `float32`, as numpy compares it.
 
+Each picture is prepared on one thread, several at once, and the model
+runs on batches of pictures (`batch`, 4 by default), never on one picture
+split across threads. The next batch is prepared while the model runs the
+last. On the CPU a batch is no faster per picture than single pictures, and
+WD14 takes about 220 MB more per picture in it; batches are what a GPU or
+CoreML needs. The CLIP export PixlStash uses takes one picture per run, so
+its batches are of one. A picture that fails is left out of its batch, and
+a failed run fails each picture in it.
+
 A model output that is not finite fails that picture with a
 `RuntimeError`, so a NaN row always comes with its error. Videos are not
 read here yet: the tagger takes their first frame through OpenCV.
@@ -284,6 +293,8 @@ loads its shared library at run time, once per process; the `onnxruntime`
 package's copy works, and so will a copy shipped beside a Rust binary. The
 API level is that of 1.24, the oldest PixlStash allows. Its threads do not
 spin between runs, because here they would spin while other threads decode.
+Models run on the CPU: `ort` would otherwise let ONNX Runtime pick the most
+efficient device, which on a Mac can be CoreML with none of its settings.
 
 `tests/test_clip_chain.py` checks the vectors against open_clip's reference
 vectors and against the Python task path, within 1e-5.
@@ -305,16 +316,15 @@ machine varied a lot, so each figure is a range:
 | 1920x1080 | decode and prepare only | 69 to 85 | 108 to 138 |
 
 On the CPU the model sets the pace, and neither side is clearly ahead.
-Python runs CLIP on all 16 pictures at once; the chain runs one picture
-at a time. Without the model, Rust decodes and prepares 1.6 to 1.9 times
+These figures predate batching. Without the model, Rust decodes and prepares 1.6 to 1.9 times
 as many pictures, and that is what sets the pace on a GPU.
 
 Turning off spinning made the most difference: with it on, the Rust chain was
 no faster than Python on camera photos. PixlStash's own Python sessions
 spin, and may gain from the same change.
 
-Not done yet: GPU execution providers, the other models, batches of
-several pictures in one run, and PixlStash calling the chains.
+Not done yet: GPU execution providers chosen by the caller, the other
+models, and PixlStash calling the chains.
 
 ## Why byte for byte
 

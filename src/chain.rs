@@ -12,8 +12,11 @@
 //!   `preprocess_image` does, run through the model, and the general tags at
 //!   or above the threshold are named as `WD14Service` names them.
 //!
-//! Pictures are prepared on several threads at once, and take turns on the
-//! model, whose runs ONNX Runtime spreads over its own threads.
+//! Each picture is prepared on one thread, several pictures at once. The
+//! model then runs on a batch of pictures, never on one picture split across
+//! threads: ONNX Runtime spreads the batch over its own threads while the
+//! next batch is prepared. A model whose export takes one picture per run
+//! gets batches of one.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -25,6 +28,12 @@ use crate::decode::{self, DecodeError};
 use crate::image::{ImageError, ImageView};
 use crate::preprocess::{self, CLIP_IMAGE_SIZE};
 use crate::runtime::{Model, ModelError};
+
+/// Pictures per model run unless the caller says otherwise. On the CPU a
+/// larger batch is no faster per picture, and WD14 takes about 220 MB more
+/// for each picture in it; GPUs and CoreML run a batch faster than its
+/// pictures one by one.
+pub const DEFAULT_BATCH: usize = 4;
 
 /// Why one picture got no answer.
 #[derive(Debug)]
@@ -128,7 +137,15 @@ impl ClipImage {
     /// different number of values.
     pub fn embed<'a>(&self, picture: impl Into<ImageView<'a>>) -> Result<Vec<f32>, ChainError> {
         let input = preprocess::clip_preprocess(picture, false)?;
-        let output = self.model.run(&Self::INPUT, input)?;
+        let output = self.run(&[input])?.pop().unwrap_or_default();
+        Self::finish(output)
+    }
+
+    fn run(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.model.run_batch(&Self::INPUT[1..], inputs)
+    }
+
+    fn finish(output: Vec<f32>) -> Result<Vec<f32>, ChainError> {
         if output.len() != Self::DIMENSIONS {
             return Err(ChainError::Model(ModelError::new(format!(
                 "the model gave {} values, not {}",
@@ -148,6 +165,11 @@ impl ClipImage {
     ///
     /// See [`ChainError`].
     pub fn embed_file(&self, path: &Path, upright: bool) -> Result<Vec<f32>, ChainError> {
+        let input = Self::prepare_file(path, upright)?;
+        Self::finish(self.run(&[input])?.pop().unwrap_or_default())
+    }
+
+    fn prepare_file(path: &Path, upright: bool) -> Result<Vec<f32>, ChainError> {
         let bytes = decode::read_file(path)?;
         let decoded = decode::decode(&bytes)?;
         drop(bytes);
@@ -156,20 +178,27 @@ impl ClipImage {
         } else {
             decoded.image
         };
-        self.embed(&picture)
+        Ok(preprocess::clip_preprocess(&picture, false)?)
     }
 
-    /// [`ClipImage::embed_file`] for each of `paths`, `workers` pictures at a
-    /// time, in the order given.
+    /// [`ClipImage::embed_file`] for each of `paths`, in the order given:
+    /// `workers` pictures prepared at a time, and up to `batch` per model run
+    /// (fewer when the model's export takes fewer).
     pub fn embed_files(
         &self,
         paths: &[PathBuf],
         workers: usize,
+        batch: usize,
         upright: bool,
     ) -> Vec<Result<Vec<f32>, ChainError>> {
-        parallel_map(paths.len(), workers, |i| {
-            guarded(|| self.embed_file(&paths[i], upright))
-        })
+        batched(
+            paths.len(),
+            workers,
+            batch_size(&self.model, batch),
+            |i| Self::prepare_file(&paths[i], upright),
+            |inputs| self.run(inputs),
+            Self::finish,
+        )
     }
 }
 
@@ -240,7 +269,14 @@ impl Wd14 {
         picture: impl Into<ImageView<'a>>,
     ) -> Result<Vec<f32>, ChainError> {
         let input = preprocess::wd14_preprocess(picture, self.size)?;
-        let output = self.model.run(&[1, self.size, self.size, 3], input)?;
+        self.finish(self.run(&[input])?.pop().unwrap_or_default())
+    }
+
+    fn run(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.model.run_batch(&[self.size, self.size, 3], inputs)
+    }
+
+    fn finish(&self, output: Vec<f32>) -> Result<Vec<f32>, ChainError> {
         let needed = self.general.last().map_or(0, |&(at, _)| at + 1);
         if output.len() < needed {
             return Err(ChainError::Model(ModelError::new(format!(
@@ -260,22 +296,34 @@ impl Wd14 {
     ///
     /// See [`ChainError`].
     pub fn probabilities_file(&self, path: &Path) -> Result<Vec<f32>, ChainError> {
+        let input = self.prepare_file(path)?;
+        self.finish(self.run(&[input])?.pop().unwrap_or_default())
+    }
+
+    fn prepare_file(&self, path: &Path) -> Result<Vec<f32>, ChainError> {
         let bytes = decode::read_file(path)?;
         let decoded = decode::decode(&bytes)?;
         drop(bytes);
-        self.probabilities(&decoded.upright()?)
+        Ok(preprocess::wd14_preprocess(&decoded.upright()?, self.size)?)
     }
 
-    /// [`Wd14::probabilities_file`] for each of `paths`, `workers` pictures
-    /// at a time, in the order given.
+    /// [`Wd14::probabilities_file`] for each of `paths`, in the order given:
+    /// `workers` pictures prepared at a time, and up to `batch` per model
+    /// run.
     pub fn probabilities_files(
         &self,
         paths: &[PathBuf],
         workers: usize,
+        batch: usize,
     ) -> Vec<Result<Vec<f32>, ChainError>> {
-        parallel_map(paths.len(), workers, |i| {
-            guarded(|| self.probabilities_file(&paths[i]))
-        })
+        batched(
+            paths.len(),
+            workers,
+            batch_size(&self.model, batch),
+            |i| self.prepare_file(&paths[i]),
+            |inputs| self.run(inputs),
+            |output| self.finish(output),
+        )
     }
 
     /// The tags `WD14Service` stores for `probabilities`: each general tag
@@ -305,6 +353,96 @@ impl Wd14 {
             .map(|(name, _)| sanitise_tag(name))
             .filter(|tag| !tag.is_empty())
             .collect()
+    }
+}
+
+/// `batch`, at least 1 and no more than the model's export takes.
+fn batch_size(model: &Model, batch: usize) -> usize {
+    batch.clamp(1, model.max_batch().unwrap_or(usize::MAX))
+}
+
+/// For each of `n` pictures, in order: `prepare(i)` on `workers` threads,
+/// one picture per thread, then `run` on up to `batch` prepared pictures at
+/// once, then `finish` on each picture's output. The next batch is prepared
+/// while `run` works on the last one. A picture that fails to prepare is
+/// left out of its batch; a failed run fails each picture in it.
+fn batched<T: Send>(
+    n: usize,
+    workers: usize,
+    batch: usize,
+    prepare: impl Fn(usize) -> Result<Vec<f32>, ChainError> + Sync,
+    run: impl Fn(&[Vec<f32>]) -> Result<Vec<Vec<f32>>, ModelError> + Sync,
+    finish: impl Fn(Vec<f32>) -> Result<T, ChainError> + Sync,
+) -> Vec<Result<T, ChainError>> {
+    let batch = batch.max(1);
+    let run_one = |mut prepared: Vec<Result<Vec<f32>, ChainError>>| {
+        let inputs: Vec<Vec<f32>> = prepared
+            .iter_mut()
+            .filter_map(|p| p.as_mut().ok().map(std::mem::take))
+            .collect();
+        let outputs: Vec<Result<Vec<f32>, ChainError>> = if inputs.is_empty() {
+            Vec::new()
+        } else {
+            match guarded(|| Ok(run(&inputs)?)) {
+                Ok(outputs) if outputs.len() == inputs.len() => {
+                    outputs.into_iter().map(Ok).collect()
+                }
+                Ok(outputs) => {
+                    let message = format!(
+                        "the model gave {} outputs for {} pictures",
+                        outputs.len(),
+                        inputs.len()
+                    );
+                    (0..inputs.len())
+                        .map(|_| Err(ChainError::Model(ModelError::new(message.clone()))))
+                        .collect()
+                }
+                Err(e) => (0..inputs.len()).map(|_| Err(clone_error(&e))).collect(),
+            }
+        };
+        let mut outputs = outputs.into_iter();
+        prepared
+            .into_iter()
+            .map(|p| {
+                p?;
+                let output = outputs.next().ok_or_else(|| {
+                    ChainError::Panic("a prepared picture had no output".into())
+                })??;
+                guarded(|| finish(output))
+            })
+            .collect::<Vec<_>>()
+    };
+    let run_one = &run_one;
+    let mut results = Vec::with_capacity(n);
+    std::thread::scope(|scope| {
+        let mut running = None;
+        for start in (0..n).step_by(batch) {
+            let count = batch.min(n - start);
+            let prepared = parallel_map(count, workers, |i| guarded(|| prepare(start + i)));
+            if let Some(done) = running.take() {
+                results.extend(join(done));
+            }
+            running = Some(scope.spawn(move || run_one(prepared)));
+        }
+        if let Some(done) = running {
+            results.extend(join(done));
+        }
+    });
+    results
+}
+
+fn join<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+/// A copy of a batch's error for each picture in the batch.
+fn clone_error(e: &ChainError) -> ChainError {
+    match e {
+        ChainError::Model(m) => ChainError::Model(m.clone()),
+        ChainError::Panic(m) => ChainError::Panic(m.clone()),
+        other => ChainError::Model(ModelError::new(other.to_string())),
     }
 }
 
@@ -455,6 +593,8 @@ pub(crate) fn guarded<T>(work: impl FnOnce() -> Result<T, ChainError>) -> Result
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     #[test]
@@ -470,6 +610,53 @@ mod tests {
             matches!(&results[1], Err(ChainError::Panic(m)) if m.contains("picture 1 met a bug"))
         );
         assert!(matches!(results[2], Ok(2)));
+    }
+
+    #[test]
+    fn batches_keep_order_skip_failed_pictures_and_fail_together() {
+        let sizes = Mutex::new(Vec::new());
+        let results = batched(
+            7,
+            3,
+            3,
+            |i| match i {
+                1 => Err(ChainError::Image(ImageError::Channels(7))),
+                _ => Ok(vec![i as f32]),
+            },
+            |inputs| {
+                sizes.lock().unwrap().push(inputs.len());
+                if inputs.iter().any(|v| v[0] == 4.0) {
+                    return Err(ModelError::new("batch with picture 4"));
+                }
+                Ok(inputs.iter().map(|v| vec![v[0] * 10.0]).collect())
+            },
+            |output| Ok(output[0]),
+        );
+        // Pictures 0-2 run as one batch less the failed picture 1; 3-5 fail
+        // together; 6 runs alone.
+        assert_eq!(*sizes.lock().unwrap(), vec![2, 3, 1]);
+        assert!(matches!(results[0], Ok(v) if v == 0.0));
+        assert!(matches!(&results[1], Err(ChainError::Image(_))));
+        assert!(matches!(results[2], Ok(v) if v == 20.0));
+        for r in &results[3..6] {
+            assert!(matches!(r, Err(ChainError::Model(m)) if m.to_string().contains("picture 4")));
+        }
+        assert!(matches!(results[6], Ok(v) if v == 60.0));
+    }
+
+    #[test]
+    fn a_model_giving_too_few_outputs_fails_its_batch_without_a_panic() {
+        let results = batched(
+            2,
+            1,
+            2,
+            |i| Ok(vec![i as f32]),
+            |_| Ok(vec![vec![0.0]]),
+            |output| Ok(output[0]),
+        );
+        assert!(results.iter().all(
+            |r| matches!(r, Err(ChainError::Model(m)) if m.to_string().contains("1 outputs for 2"))
+        ));
     }
 
     #[test]

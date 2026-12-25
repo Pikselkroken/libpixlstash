@@ -31,7 +31,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::batch::panic_message;
-use crate::chain::{ChainError, ClipImage, Wd14, guarded};
+use crate::chain::{ChainError, ClipImage, DEFAULT_BATCH, Wd14, guarded};
 use crate::decode::DecodeError;
 use crate::image::{Image, ImageError, ImageView, check_size};
 use crate::prepare::{self, ClipPrepared, PrepareError};
@@ -359,6 +359,14 @@ fn batch_threads(threads: Option<usize>, n: usize) -> PyResult<usize> {
         None => cores,
     };
     Ok(wanted.min(n).max(1))
+}
+
+/// A model batch size from Python: at least 1.
+fn batch_size(batch: usize) -> PyResult<usize> {
+    if batch == 0 {
+        return Err(PyValueError::new_err("batch must be at least 1"));
+    }
+    Ok(batch)
 }
 
 /// Prepare each of `images` with `work`, `threads` pictures at a time, into
@@ -736,7 +744,7 @@ fn load_onnxruntime(py: Python<'_>, library: PathBuf) -> PyResult<()> {
 ///
 /// ``path`` is the visual half of Immich's ViT-B-32 export
 /// (``visual/model.onnx``). ``threads`` is ONNX Runtime's thread count for
-/// one run; by default it uses every core.
+/// each batch's run; by default it uses every core.
 #[pyclass(frozen)]
 struct ClipImageModel {
     inner: ClipImage,
@@ -759,24 +767,29 @@ impl ClipImageModel {
     }
 
     /// The embeddings of the pictures in ``paths``, read as stored (or
-    /// turned upright with ``upright=True``), ``workers`` pictures at a time.
+    /// turned upright with ``upright=True``): ``workers`` pictures prepared
+    /// at a time, one per thread, and up to ``batch`` per model run. The
+    /// export PixlStash uses takes one picture per run, so its batches are
+    /// of one.
     ///
     /// Returns ``(vectors, errors)``: a ``float32`` array of shape
     /// ``(len(paths), 512)``, and a dict from the place of each picture that
     /// failed to its exception. A failed picture's row is NaN; the others are
     /// still made.
-    #[pyo3(signature = (paths, workers = None, upright = false))]
+    #[pyo3(signature = (paths, workers = None, upright = false, batch = DEFAULT_BATCH))]
     fn embed_files<'py>(
         &self,
         py: Python<'py>,
         paths: Vec<PathBuf>,
         workers: Option<usize>,
         upright: bool,
+        batch: usize,
     ) -> PyResult<(Bound<'py, PyArrayDyn<f32>>, Bound<'py, PyDict>)> {
         no_panic(|| {
             let n = paths.len();
             let workers = batch_threads(workers, n)?;
-            let results = py.detach(|| self.inner.embed_files(&paths, workers, upright));
+            let batch = batch_size(batch)?;
+            let results = py.detach(|| self.inner.embed_files(&paths, workers, batch, upright));
             let dims = ClipImage::DIMENSIONS;
             let mut vectors = Vec::with_capacity(n * dims);
             let errors = PyDict::new(py);
@@ -802,8 +815,8 @@ type PictureTags = Option<Vec<String>>;
 /// tags, as the tagging task makes them. Call ``load_onnxruntime`` first.
 ///
 /// ``model`` is its ``model.onnx`` and ``tags`` its ``selected_tags.csv``.
-/// ``threads`` is ONNX Runtime's thread count for one run; by default it
-/// uses every core.
+/// ``threads`` is ONNX Runtime's thread count for each batch's run; by
+/// default it uses every core.
 #[pyclass(frozen)]
 struct Wd14Model {
     inner: Wd14,
@@ -838,23 +851,25 @@ impl Wd14Model {
     }
 
     /// The probability of each general tag for the pictures in ``paths``,
-    /// turned upright as the tagging task reads them, ``workers`` pictures at
-    /// a time.
+    /// turned upright as the tagging task reads them: ``workers`` pictures
+    /// prepared at a time, one per thread, and ``batch`` per model run.
     ///
     /// Returns ``(probabilities, errors)``: a ``float32`` array of shape
     /// ``(len(paths), len(general_tags))``, and a dict from the place of each
     /// picture that failed to its exception. A failed picture's row is NaN.
-    #[pyo3(signature = (paths, workers = None))]
+    #[pyo3(signature = (paths, workers = None, batch = DEFAULT_BATCH))]
     fn probabilities<'py>(
         &self,
         py: Python<'py>,
         paths: Vec<PathBuf>,
         workers: Option<usize>,
+        batch: usize,
     ) -> PyResult<(Bound<'py, PyArrayDyn<f32>>, Bound<'py, PyDict>)> {
         no_panic(|| {
             let n = paths.len();
             let workers = batch_threads(workers, n)?;
-            let results = py.detach(|| self.inner.probabilities_files(&paths, workers));
+            let batch = batch_size(batch)?;
+            let results = py.detach(|| self.inner.probabilities_files(&paths, workers, batch));
             let tags = self.inner.general_tags().len();
             let mut values = Vec::new();
             values
@@ -881,7 +896,7 @@ impl Wd14Model {
     ///
     /// Returns ``(tags, errors)``: one list of tags per picture, ``None`` for
     /// a picture that failed, and a dict from its place to its exception.
-    #[pyo3(signature = (paths, *, threshold, exclude = Vec::new(), workers = None))]
+    #[pyo3(signature = (paths, *, threshold, exclude = Vec::new(), workers = None, batch = DEFAULT_BATCH))]
     fn tag_files<'py>(
         &self,
         py: Python<'py>,
@@ -889,13 +904,15 @@ impl Wd14Model {
         threshold: f64,
         exclude: Vec<String>,
         workers: Option<usize>,
+        batch: usize,
     ) -> PyResult<(Vec<PictureTags>, Bound<'py, PyDict>)> {
         no_panic(|| {
             let workers = batch_threads(workers, paths.len())?;
+            let batch = batch_size(batch)?;
             let exclude: HashSet<String> = exclude.into_iter().collect();
             let results = py.detach(|| {
                 self.inner
-                    .probabilities_files(&paths, workers)
+                    .probabilities_files(&paths, workers, batch)
                     .into_iter()
                     .map(|r| {
                         r.and_then(|p| guarded(|| Ok(self.inner.tags(&p, threshold, &exclude))))

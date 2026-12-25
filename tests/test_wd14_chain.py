@@ -139,3 +139,26 @@ def test_the_threshold_must_be_given(model, tmp_path):
     with pytest.raises(TypeError):
         model.tag_files([])
     assert model.tag_files([], threshold=0.5) == ([], {})
+
+
+def test_batches_give_each_picture_its_own_answer_in_place(model, tmp_path):
+    """A batch runs its pictures as one tensor. Each row must still be its
+    own picture's, in the order given, and a file that fails is left out of
+    its batch without moving the others."""
+    paths = sample_files(tmp_path)
+    broken = tmp_path / "broken.jpg"
+    broken.write_bytes(b"not a picture")
+    paths.insert(2, broken)
+    alone, alone_errors = model.probabilities(paths, batch=1)
+    batched, errors = model.probabilities(paths, batch=3)
+    assert list(errors) == list(alone_errors) == [2]
+    assert np.isnan(batched[2]).all()
+    rows = [i for i in range(len(paths)) if i != 2]
+    np.testing.assert_allclose(batched[rows], alone[rows], atol=TOLERANCE, rtol=0)
+    # Each row differs from its neighbours: no picture got another's row.
+    assert all(not np.allclose(batched[a], batched[b]) for a, b in zip(rows, rows[1:]))
+
+
+def test_a_batch_of_zero_is_a_value_error(model, tmp_path):
+    with pytest.raises(ValueError, match="batch"):
+        model.probabilities([tmp_path / "x.jpg"], batch=0)

@@ -203,3 +203,13 @@ def test_zero_threads_or_workers_are_value_errors(model, tmp_path):
     visual = clip_file(CLIP_VISUAL_FILE)
     with pytest.raises(ValueError):
         libpixlstash.ClipImageModel(visual, threads=0)
+
+
+def test_a_batch_larger_than_the_export_takes_runs_one_at_a_time(model, tmp_path):
+    """The CLIP export takes one picture per run, so a larger batch is cut
+    to one rather than failing."""
+    paths = sample_files(tmp_path)[:3]
+    one, _ = model.embed_files(paths, batch=1)
+    many, errors = model.embed_files(paths, batch=8)
+    assert errors == {}
+    np.testing.assert_array_equal(many, one)
