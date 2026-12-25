@@ -50,7 +50,12 @@ def test_hash_one_wheel_names_and_hashes_the_one_wheel(tmp_path):
         # A build tag makes pip prefer the file over the real wheel.
         ["libpixlstash-0.1.0-1-cp311-abi3-manylinux_2_28_x86_64.whl"],
         # A newline would add a line of its own to $GITHUB_OUTPUT.
-        ["libpixlstash-0.1.0-cp311-abi3-win_amd64.whl\nsha256=0"],
+        pytest.param(
+            ["libpixlstash-0.1.0-cp311-abi3-win_amd64.whl\nsha256=0"],
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="Windows cannot name a file so"
+            ),
+        ),
         ["other-0.1.0-cp311-abi3-win_amd64.whl"],
         # An Arabic-Indic digit one: a digit to ``\d`` without re.ASCII.
         ["libpixlstash-\u0661.1.0-cp311-abi3-win_amd64.whl"],

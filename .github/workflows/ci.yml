@@ -40,7 +40,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        # ubuntu-24.04-arm: OpenCV's Linux aarch64 build may fuse multiply-adds
+        # differently from its macOS one, and the release ships both wheels.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:

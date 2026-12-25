@@ -13,7 +13,6 @@ Runtime library is the ``onnxruntime`` package's own copy.
 """
 
 import json
-import os
 from pathlib import Path
 
 import libpixlstash
@@ -52,7 +51,7 @@ def python_clip() -> ClipReference:
 def test_reference_pictures_give_open_clips_vectors(model, tmp_path):
     """The reference pictures the task would read as RGB already: saved
     losslessly, embedded from their files."""
-    reference = json.loads(REFERENCE.read_text())["images"]
+    reference = json.loads(REFERENCE.read_text(encoding="utf-8"))["images"]
     pictures = clip_reference_images()
     names = ["landscape", "small_grey", "thin_strip", "square_224"]
     paths = []
@@ -193,7 +192,9 @@ def test_onnxruntime_is_loaded_from_an_absolute_path_and_only_once(model):
     # The same library again is fine; another one is refused.
     libpixlstash.load_onnxruntime(onnxruntime_library())
     with pytest.raises(RuntimeError, match="already loaded"):
-        libpixlstash.load_onnxruntime(Path(os.sep) / "elsewhere" / "libonnxruntime.so")
+        libpixlstash.load_onnxruntime(
+            Path(onnxruntime_library()).with_name("elsewhere-onnxruntime")
+        )
 
 
 def test_zero_threads_or_workers_are_value_errors(model, tmp_path):
