@@ -354,10 +354,30 @@ versions the crate reproduces.
 it static, with its symbols hidden, into `target/native`. `build.rs` reads
 `target/native/link.txt`, or the folder in `LIBPIXLSTASH_NATIVE`.
 
+## From Rust
+
+```
+cargo add libpixlstash
+```
+
+The default features need nothing but Rust: JPEG, PNG, WebP, GIF, BMP and
+TIFF decoding, the Pillow and OpenCV resizes and the CLIP and WD14
+preprocessing. Two features add more:
+
+- `onnx` runs CLIP and WD14 with ONNX Runtime. Its shared library is loaded at
+  run time (`runtime::load`), so nothing is downloaded or linked at build
+  time.
+- `native` adds HEIC, HEIF and AVIF through libheif and libavif, linked
+  statically. Build those once with `native/build.py` (it needs cmake, ninja,
+  meson, nasm on x86-64, git and a C++ compiler) and point
+  `LIBPIXLSTASH_NATIVE` at its `--prefix`. A build with `native` carries the
+  LGPL-3.0 of libheif and libde265 (see Licence).
+
 ## Releases
 
 `.github/workflows/release.yml` builds the wheels, tests each on a clean
 machine, and publishes them to PyPI when a `v<version>` tag is pushed. The
+crate goes to crates.io with `cargo publish`. The
 version comes from `Cargo.toml`, and the tag must match it. Its header lists
 the GitHub and PyPI settings it needs.
 

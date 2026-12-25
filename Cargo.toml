@@ -6,7 +6,21 @@ rust-version = "1.92"
 license = "Apache-2.0 AND MIT-CMU AND BSD-3-Clause"
 description = "PixlStash's image and ML preprocessing, byte for byte as Pillow and OpenCV do it"
 repository = "https://github.com/pikselkroken/libpixlstash"
-publish = false
+readme = "README.md"
+keywords = ["image", "pillow", "opencv", "clip", "decoding"]
+categories = ["multimedia::images", "computer-vision"]
+# A list of what to upload, not of what to leave out: tests/ and benches/ are
+# GPL-3.0 (copied from PixlStash) and must never ship with the crate.
+include = [
+    "/src/**",
+    "/native/**",
+    "/build.rs",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+]
 
 [lib]
 name = "libpixlstash"
