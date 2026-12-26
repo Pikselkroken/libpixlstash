@@ -372,7 +372,7 @@ impl Unpacker {
     }
 
     fn row(&self, src: &[u8], out: &mut [u8]) {
-        let pixels = out.chunks_exact_mut(3);
+        let pixels = out.as_chunks_mut::<3>().0.iter_mut();
         match self.layout {
             Layout::Bilevel { white_is_zero } => {
                 for (x, px) in pixels.enumerate() {
@@ -396,12 +396,12 @@ impl Unpacker {
                 }
             }
             Layout::GreyAndMore => {
-                for (px, s) in pixels.zip(src.chunks_exact(2)) {
+                for (px, s) in pixels.zip(src.as_chunks::<2>().0) {
                     px.fill(s[0]);
                 }
             }
             Layout::Grey16 => {
-                for (px, s) in pixels.zip(src.chunks_exact(2)) {
+                for (px, s) in pixels.zip(src.as_chunks::<2>().0) {
                     let (high, low) = if self.big { (s[0], s[1]) } else { (s[1], s[0]) };
                     px.fill(if high == 0 { low } else { 255 });
                 }
@@ -449,7 +449,7 @@ impl Unpacker {
                 }
             }
             Layout::Float => {
-                for (px, s) in pixels.zip(src.chunks_exact(4)) {
+                for (px, s) in pixels.zip(src.as_chunks::<4>().0) {
                     let b = [s[0], s[1], s[2], s[3]];
                     let v = if self.float_little {
                         f32::from_le_bytes(b)
@@ -1604,7 +1604,7 @@ fn jpeg(
         let row = image.row(y);
         if colour == JpegColour::Grey {
             // Grey comes back as RGB with three equal samples.
-            out.extend(row.chunks_exact(3).map(|p| p[0]));
+            out.extend(row.as_chunks::<3>().0.iter().map(|p| p[0]));
         } else {
             out.extend_from_slice(row);
         }

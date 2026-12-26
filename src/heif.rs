@@ -419,7 +419,7 @@ fn to_rgb(row: &[u8], mode: Mode, rgb: &mut Vec<u8>) {
         Mode::Rgba {
             premultiplied: true,
         } => {
-            for p in row.chunks_exact(4) {
+            for p in row.as_chunks::<4>().0 {
                 let alpha = u32::from(p[3]);
                 if alpha == 0 || alpha == 255 {
                     rgb.extend_from_slice(&p[..3]);
@@ -435,7 +435,7 @@ fn to_rgb(row: &[u8], mode: Mode, rgb: &mut Vec<u8>) {
         // clips it at 255.
         Mode::Grey16(bits) => {
             let shift = 16 - bits.clamp(9, 16) as u32;
-            for s in row.chunks_exact(2) {
+            for s in row.as_chunks::<2>().0 {
                 let v = u32::from(u16::from_ne_bytes([s[0], s[1]])) << shift;
                 let v = v.min(255) as u8;
                 rgb.extend_from_slice(&[v, v, v]);

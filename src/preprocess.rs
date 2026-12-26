@@ -93,7 +93,7 @@ pub fn clip_preprocess<'a>(
         .to_rgb();
     let plane = CLIP_IMAGE_SIZE * CLIP_IMAGE_SIZE;
     let mut out = vec![0f32; 3 * plane];
-    for (i, px) in crop.data().chunks_exact(3).enumerate() {
+    for (i, px) in crop.data().as_chunks::<3>().0.iter().enumerate() {
         for c in 0..3 {
             // numpy's float32 ops in the same order: / 255, - mean, / std.
             out[c * plane + i] = (f32::from(px[c]) / 255.0 - CLIP_MEAN[c]) / CLIP_STD[c];
@@ -156,8 +156,10 @@ impl Rows for PaddedBgr<'_> {
         let start = self.pad_l * 3;
         let pixels = &mut scratch[start..start + self.img.width() * 3];
         for (dst, src) in pixels
-            .chunks_exact_mut(3)
-            .zip(self.img.row(sy).chunks_exact(3))
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(self.img.row(sy).as_chunks::<3>().0)
         {
             dst[0] = src[2];
             dst[1] = src[1];
