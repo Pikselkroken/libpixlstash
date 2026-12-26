@@ -9,7 +9,7 @@
 
 use crate::image::{Image, ImageError, ImageView, Rows};
 use crate::opencv::resize_area_rows;
-use crate::pillow::{Filter, resize, resize_nearest};
+use crate::pillow::{Filter, resize_crop, resize_nearest_crop};
 
 /// The side of CLIP's square input.
 pub const CLIP_IMAGE_SIZE: usize = 224;
@@ -38,6 +38,9 @@ pub const WD14_MAX_PADDED_SIDE: usize = 1 << 15;
 /// does for a PIL image. The long side is truncated, and an image whose short
 /// side is already the size is returned unchanged.
 ///
+/// This makes the whole resize, which for a long strip can be hundreds of
+/// megabytes or too big to make. [`clip_preprocess`] resizes only its crop.
+///
 /// `nearest` is for a palette (`P`) or bilevel (`1`) picture, given already
 /// converted to RGB or grey: Pillow resizes those with nearest neighbour
 /// whatever filter is asked for.
@@ -46,23 +49,37 @@ pub fn clip_first_resize<'a>(
     nearest: bool,
 ) -> Result<Image, ImageError> {
     let img = img.into();
-    let (w, h) = (img.width(), img.height());
+    let (out_w, out_h) = clip_resized_size(img.width(), img.height());
+    clip_resize_crop(img, nearest, (out_w, out_h), (0, 0, out_w, out_h))
+}
+
+/// The size [`clip_first_resize`] gives a `w` x `h` picture.
+fn clip_resized_size(w: usize, h: usize) -> (usize, usize) {
     let (short, long) = if w <= h { (w, h) } else { (h, w) };
     if short == CLIP_IMAGE_SIZE {
-        return Ok(img.to_image());
+        return (w, h);
     }
     // Python's true division of two ints, then int(): both exact here, as the
     // operands are integers well inside f64's range.
     let new_long = ((CLIP_IMAGE_SIZE * long) as f64 / short as f64) as usize;
-    let (out_w, out_h) = if w <= h {
+    if w <= h {
         (CLIP_IMAGE_SIZE, new_long)
     } else {
         (new_long, CLIP_IMAGE_SIZE)
-    };
-    if nearest {
-        return resize_nearest(img, out_w, out_h);
     }
-    resize(img, out_w, out_h, Filter::Bicubic)
+}
+
+/// [`clip_first_resize`] to `size`, computing only `crop` of it.
+fn clip_resize_crop(
+    img: ImageView<'_>,
+    nearest: bool,
+    (out_w, out_h): (usize, usize),
+    crop: (usize, usize, usize, usize),
+) -> Result<Image, ImageError> {
+    if nearest {
+        return resize_nearest_crop(img, out_w, out_h, crop);
+    }
+    resize_crop(img, out_w, out_h, crop, Filter::Bicubic)
 }
 
 /// open_clip's preprocessing of one image: a bicubic resize of the short side
@@ -76,21 +93,26 @@ pub fn clip_first_resize<'a>(
 ///
 /// # Errors
 ///
-/// None in practice; the resize's size check is passed on.
+/// None in practice: the crop is always 224 x 224, so its size check passes.
 pub fn clip_preprocess<'a>(
     img: impl Into<ImageView<'a>>,
     nearest: bool,
 ) -> Result<Vec<f32>, ImageError> {
-    let resized = clip_first_resize(img, nearest)?;
-    let (w, h) = (resized.width(), resized.height());
+    let img = img.into();
+    let (w, h) = clip_resized_size(img.width(), img.height());
     // Python's round() rounds half to even.
     let top = ((h - CLIP_IMAGE_SIZE) as f64 / 2.0).round_ties_even() as usize;
     let left = ((w - CLIP_IMAGE_SIZE) as f64 / 2.0).round_ties_even() as usize;
-    // open_clip converts to RGB after the crop, so a grey picture is resized
-    // as grey.
-    let crop = resized
-        .crop(left, top, CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE)
-        .to_rgb();
+    // Only the crop is resized: a long strip's full resize can be hundreds of
+    // megabytes. open_clip converts to RGB after the crop, so a grey picture
+    // is resized as grey.
+    let crop = clip_resize_crop(
+        img,
+        nearest,
+        (w, h),
+        (left, top, CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE),
+    )?
+    .to_rgb();
     let plane = CLIP_IMAGE_SIZE * CLIP_IMAGE_SIZE;
     let mut out = vec![0f32; 3 * plane];
     for (i, px) in crop.data().chunks_exact(3).enumerate() {
@@ -218,6 +240,21 @@ mod tests {
                 out[c * plane],
                 (128.0f32 / 255.0 - CLIP_MEAN[c]) / CLIP_STD[c]
             );
+        }
+    }
+
+    #[test]
+    fn clip_takes_strips_too_long_to_resize_whole() {
+        // 3567 x 1 resizes to 799,008 x 224, over MAX_PIXELS; 6000 x 1 to a
+        // side over MAX_SIDE. Only the 224 x 224 crop is made.
+        for (w, h, cn) in [(3567, 1, 4), (1, 3567, 3), (6000, 1, 1)] {
+            let img = Image::filled(w, h, cn, 200).unwrap();
+            let want = (200.0f32 / 255.0 - CLIP_MEAN[0]) / CLIP_STD[0];
+            for nearest in [false, true] {
+                let out = clip_preprocess(&img, nearest).unwrap();
+                assert_eq!(out.len(), 3 * 224 * 224);
+                assert_eq!(out[0], want, "{w}x{h}x{cn} nearest={nearest}");
+            }
         }
     }
 

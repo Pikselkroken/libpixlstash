@@ -193,11 +193,24 @@ def test_clip_reproduces_the_preprocessing_of_the_reference_images():
 
 
 @pytest.mark.parametrize(
-    "size", [(225, 224), (224, 999), (223, 301), (1000, 1001), (3, 2000), (513, 512)]
+    "size",
+    [
+        (225, 224),
+        (224, 999),
+        (223, 301),
+        (1000, 1001),
+        (3, 2000),
+        (513, 512),
+        (4000, 1),
+        (1, 4000),
+    ],
 )
 @pytest.mark.parametrize("mode", ["L", "RGB", "RGBA", "P"])
 def test_clip_matches_python_for_odd_sizes_and_modes(size, mode):
-    """Odd sizes reach the crop's round-half-to-even; each mode its own resize."""
+    """Odd sizes reach the crop's round-half-to-even; each mode its own resize.
+
+    A 4000 x 1 strip resizes to almost 900,000 x 224, too big to make whole.
+    """
     width, height = size
     pixels = _pictures(height, width, 3)["gradient"]
     picture = Image.fromarray(pixels).convert(mode)
