@@ -1,7 +1,7 @@
 # Every push to main and every pull request: the Rust checks, then the Python
 # module built on Linux (x86-64 and aarch64), Apple Silicon macOS and Windows
 # and tested against Pillow, OpenCV, pillow-heif and ONNX Runtime
-# (tests/requirements.txt).
+# (tests/requirements.txt), on Python 3.12 and, on x86-64 Linux, on 3.11 too.
 
 name: CI
 
@@ -39,13 +39,18 @@ jobs:
       - run: cargo test --locked --features onnx
 
   python:
-    name: tests (${{ matrix.os }})
+    name: tests (${{ matrix.os }}, Python ${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
         # ubuntu-24.04-arm: OpenCV's Linux aarch64 build may fuse multiply-adds
         # differently from its macOS one, and the release ships both wheels.
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
+        python: ['3.12']
+        # 3.11: the oldest Python the wheel supports (pyproject.toml).
+        include:
+          - os: ubuntu-24.04
+            python: '3.11'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -61,7 +66,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
 
       - id: wheel
         uses: ./.github/actions/wheel
@@ -69,9 +74,16 @@ jobs:
       - name: Install the test requirements and the wheel
         env:
           WHEEL_DIR: ${{ steps.wheel.outputs.wheel-dir }}
+          PYTHON_VERSION: ${{ matrix.python }}
         run: |
           set -euo pipefail
-          python -m pip install -r tests/requirements.txt
+          if [ "$PYTHON_VERSION" = 3.11 ]; then
+            # numpy 2.4.6 is the last numpy for 3.11; every other pin is kept.
+            grep -v '^numpy==' tests/requirements.txt > "$RUNNER_TEMP/requirements-3.11.txt"
+            python -m pip install -r "$RUNNER_TEMP/requirements-3.11.txt" numpy==2.4.6
+          else
+            python -m pip install -r tests/requirements.txt
+          fi
           pip install --no-deps "$WHEEL_DIR"/libpixlstash-*.whl
 
       # The CLIP and WD14 models the chain tests run. Saved only from a push to

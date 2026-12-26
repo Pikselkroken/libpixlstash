@@ -14,7 +14,7 @@ description: >-
   away after it.
   It builds code from the checkout, so a workflow must not call it from
   `pull_request_target` or `workflow_run` with a pull request checked out.
-  Needs Python 3.12 set up before it.
+  Needs Python 3.11 or later set up before it.
 outputs:
   wheel-dir:
     description: The folder holding the one libpixlstash wheel.
