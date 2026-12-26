@@ -761,7 +761,8 @@ mod tests {
         let mut one = b"<x tiff:Orientation=\"1\"/>\0tail".to_vec();
         reset_xmp_orientation(&mut one);
         assert_eq!(one, b"<x tiff:Orientation=\"1\"/>\0tail");
-        // Latin-1 text with no orientation is still cut at its last NUL.
+        // Latin-1 text with no orientation is still cut at its last NUL. It
+        // stays latin-1, where pillow-heif re-encodes it as UTF-8.
         let mut latin1 = b"<x caf\xe9=\"1\"/>\0<x tiff:Orientation=\"6\"/>".to_vec();
         reset_xmp_orientation(&mut latin1);
         assert_eq!(latin1, b"<x caf\xe9=\"1\"/>\0");
