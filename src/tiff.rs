@@ -1562,7 +1562,14 @@ fn jpeg(
     // libtiff's JPEGPreDecode: the stream must be the strip's or tile's size,
     // except that a last strip may hold more rows. It is checked from the
     // frame header, before anything is decoded.
-    let (stream_width, stream_height) = jpeg_size(bytes)?;
+    let (stream_width, stream_height, components) = jpeg_size(bytes)?;
+    // JPEGPreDecode also wants one component for grey and three otherwise.
+    let wanted = if colour == JpegColour::Grey { 1 } else { 3 };
+    if components != wanted {
+        return Err(corrupt(format!(
+            "improper JPEG component count: expected {wanted}, got {components}"
+        )));
+    }
     let fits =
         stream_width == width && (stream_height == rows || (last_strip && stream_height > rows));
     if !fits {
