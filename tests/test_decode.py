@@ -221,6 +221,29 @@ def test_orientation_is_the_backends_for_random_and_broken_metadata(seed):
     assert turned > 10
 
 
+@pytest.mark.parametrize(
+    "space, expected",
+    # \x1c is whitespace to str.isspace but not to fromhex, so no EXIF.
+    [(" ", 6), ("\t", 6), ("\v", 6), ("\f", 6), ("\r", 6), ("\x1c", 1)],
+)
+def test_a_raw_profile_skips_the_whitespace_python_skips(space, expected):
+    # IFD0 with one entry: orientation 6.
+    block = b"MM\0*\0\0\0\x08\0\x01" + struct.pack(">HHIHH", 0x0112, 3, 1, 6, 0)
+    block += b"\0\0\0\0"
+    hexed = space.join(f"{b:02x}" for b in block)
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Raw profile type exif", f"\nexif\n{len(block):8d}\n{hexed}\n")
+    out = io.BytesIO()
+    _photo(np.random.default_rng(7), random.Random(7), 30, 20).save(
+        out, "PNG", pnginfo=info
+    )
+    with Image.open(io.BytesIO(out.getvalue())) as picture:
+        upright = np.asarray(exif_transposed(picture).convert("RGB"))
+    pixels, orientation = libpixlstash.decode(out.getvalue(), upright=True)
+    assert orientation == expected
+    np.testing.assert_array_equal(pixels, upright)
+
+
 def test_read_takes_a_path_and_gives_what_decode_gives(tmp_path):
     name, data = _encode(np.random.default_rng(1), random.Random(1))
     path = tmp_path / "picture"
