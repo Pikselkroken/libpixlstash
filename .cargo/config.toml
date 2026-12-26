@@ -1,0 +1,7 @@
+# The C runtime linked in statically on Windows, as native/build.py builds the
+# C and C++ libraries, so the module needs no Visual C++ runtime DLL.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

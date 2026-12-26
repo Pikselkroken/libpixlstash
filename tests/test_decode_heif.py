@@ -14,6 +14,8 @@ and XMP orientations with and without them.
 import importlib.metadata
 import os
 import random
+import struct
+import sys
 import tempfile
 
 import libpixlstash
@@ -362,3 +364,39 @@ def test_the_installed_wheel_carries_each_linked_librarys_licence():
     }
     linked = {"libheif", "libde265", "libavif", "dav1d", "libyuv"}
     assert {f"{name}.txt" for name in linked} <= files, files
+
+
+def _pe_imports(path) -> list[str]:
+    """The DLL names in a PE32+ file's import table."""
+    data = open(path, "rb").read()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe : pe + 4] == b"PE\0\0"
+    sections, optional_size = struct.unpack_from("<2xH12xH", data, pe + 4)
+    optional = pe + 24
+    assert struct.unpack_from("<H", data, optional)[0] == 0x20B  # PE32+
+    import_rva = struct.unpack_from("<I", data, optional + 112 + 8)[0]
+    table = [
+        struct.unpack_from("<8xII4xI", data, optional + optional_size + 40 * i)
+        for i in range(sections)
+    ]  # (size, rva, file offset) of each section
+
+    def offset(rva: int) -> int:
+        size, start, raw = next(t for t in table if t[1] <= rva < t[1] + t[0])
+        return raw + rva - start
+
+    names, at = [], offset(import_rva)
+    while (name_rva := struct.unpack_from("<12xI", data, at)[0]) != 0:
+        name = offset(name_rva)
+        names.append(data[name : data.index(b"\0", name)].decode("ascii"))
+        at += 20
+    return names
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows module")
+def test_the_windows_module_needs_no_visual_cpp_runtime():
+    """CPython ships vcruntime140.dll but not msvcp140.dll, and a clean
+    Windows has neither unless something installed Visual C++. So the module
+    must carry its runtime statically: wrong if it imports any of them."""
+    module = libpixlstash.libpixlstash.__file__
+    imports = [name.lower() for name in _pe_imports(module)]
+    assert not [n for n in imports if n.startswith(("msvcp", "vcruntime"))], imports

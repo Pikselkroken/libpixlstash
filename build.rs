@@ -57,6 +57,16 @@ fn main() {
     // libheif, libde265 and libyuv are C++.
     let target = env::var("CARGO_CFG_TARGET_OS").expect("set by cargo");
     let env_ = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    // native/build.py builds the C and C++ libraries with MSVC's static
+    // runtime; Rust's default dynamic one would clash with it at link time.
+    let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if env_ == "msvc" && !features.split(',').any(|f| f == "crt-static") {
+        panic!(
+            "the native feature on MSVC needs the static C runtime: build with \
+             RUSTFLAGS=\"-C target-feature=+crt-static\" (this repository's \
+             .cargo/config.toml sets it)"
+        );
+    }
     match (target.as_str(), env_.as_str()) {
         ("macos" | "ios", _) => println!("cargo:rustc-link-lib=dylib=c++"),
         ("windows", "msvc") => {}

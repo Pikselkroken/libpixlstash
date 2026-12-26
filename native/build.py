@@ -221,20 +221,36 @@ def _tarball(name: str, downloads: Path, sources: Path) -> Path:
     return inner
 
 
-def _patch_dav1d_for_msvc(dav1d: Path) -> None:
-    """Let MSVC's preprocessor read dav1d's stand-in ``stdatomic.h``.
+def _patch_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise SystemExit(f"{path}: the text to patch is not there once")
+    path.write_text(text.replace(old, new))
 
-    The header asks ``defined(__clang__) && __has_include_next(...)``, which
-    is false for ``cl``. Current ``cl`` still rejects the undefined
+
+def _patch_dav1d_for_msvc(dav1d: Path) -> None:
+    """Two changes for MSVC.
+
+    Let its preprocessor read dav1d's stand-in ``stdatomic.h``. The header
+    asks ``defined(__clang__) && __has_include_next(...)``, which is false
+    for ``cl``. Current ``cl`` still rejects the undefined
     ``__has_include_next`` (C7780), so the test becomes ``0``: the same
     answer, for the only compiler this build uses on Windows.
+
+    Link the C runtime statically (``b_vscrt=mt``), as every other library
+    here does. libavif runs dav1d's meson with fixed options, so the default
+    goes in dav1d's ``project()``.
     """
-    header = dav1d / "include" / "compat" / "msvc" / "stdatomic.h"
-    old = "#if defined(__clang__) && __has_include_next(<stdatomic.h>)"
-    text = header.read_text()
-    if text.count(old) != 1:
-        raise SystemExit(f"{header}: the line to patch is not there once")
-    header.write_text(text.replace(old, "#if 0 /* libpixlstash: cl, never clang-cl */"))
+    _patch_once(
+        dav1d / "include" / "compat" / "msvc" / "stdatomic.h",
+        "#if defined(__clang__) && __has_include_next(<stdatomic.h>)",
+        "#if 0 /* libpixlstash: cl, never clang-cl */",
+    )
+    _patch_once(
+        dav1d / "meson.build",
+        "    default_options: ['c_std=c99',\n",
+        "    default_options: ['c_std=c99', 'b_vscrt=mt',\n",
+    )
 
 
 def _checkout(name: str, target: Path) -> Path:
@@ -280,6 +296,17 @@ def _cmake(
             "-DCMAKE_C_VISIBILITY_PRESET=hidden",
             "-DCMAKE_CXX_VISIBILITY_PRESET=hidden",
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+            # Windows: the C and C++ runtimes linked in statically, so the
+            # module needs no msvcp140.dll, which Python does not ship and a
+            # clean Windows lacks. The Rust side matches (.cargo/config.toml).
+            *(
+                [
+                    "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+                    "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW",
+                ]
+                if sys.platform == "win32"
+                else []
+            ),
             *options,
         ],
         build,

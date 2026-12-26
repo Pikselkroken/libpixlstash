@@ -44,7 +44,8 @@ pub enum DecodeError {
     OutOfMemory(String),
     /// A valid picture this crate does not decode: a WebP that needs more
     /// decoder memory than its limit, the working memory for its size and
-    /// file plus [`WEBP_TABLE_BYTES`]. Pillow may open it.
+    /// file plus [`WEBP_TABLE_BYTES`]. Pillow may open it. (`image-webp`
+    /// 0.2.5 does not count lossless Huffman tables yet: see the README.)
     Unsupported(String),
 }
 
@@ -314,7 +315,9 @@ pub fn sniff(data: &[u8]) -> Option<Format> {
 /// [`crate::image::MAX_PIXELS`], which Pillow refuses as a decompression
 /// bomb. The size is checked from the header, before the pixels are
 /// allocated. [`DecodeError::Unsupported`] for a WebP whose decoding needs
-/// more memory than [`WEBP_TABLE_BYTES`] allows.
+/// more memory than [`WEBP_TABLE_BYTES`] allows, except, for now, a lossless
+/// WebP's Huffman tables, which `image-webp` 0.2.5 does not count (see the
+/// README's known gap).
 pub fn decode(data: &[u8]) -> Result<Decoded, DecodeError> {
     let format = sniff(data).ok_or(DecodeError::Format)?;
     let (image, meta) = match format {
@@ -675,7 +678,8 @@ fn row_count(width: usize, height: usize, interlaced: bool) -> usize {
 /// can ask for over 3 GB. libwebp's encoder writes at most 2,600 groups
 /// (`MAX_HUFF_IMAGE_SIZE`), 130 MiB at most. A file that needs more is
 /// valid but refused as [`DecodeError::Unsupported`], for the backend to
-/// open with Pillow.
+/// open with Pillow. `image-webp` 0.2.5 does not count the tables against
+/// this limit yet (see the README's known gap).
 pub const WEBP_TABLE_BYTES: usize = 160 << 20;
 
 fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
@@ -700,7 +704,7 @@ fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
     ensure_free(working, "the WebP decoder's working memory")?;
     // `image-webp` counts what it allocates and fails cleanly past a limit.
     // Beyond the working memory checked above, the limit allows for the
-    // tables, which almost no picture comes near, so they are not reserved,
+    // tables (not counted by 0.2.5 yet: the README's known gap), which almost no picture comes near, so they are not reserved,
     // and for the lossy decoder's buffer for its last partition, which grows
     // to a power of two before it is copied.
     let limit = working

@@ -179,29 +179,27 @@ Memory is bounded where a small file could ask for much of it:
 A lossless WebP's Huffman tables are not bounded by its size. A picture
 can name up to 65,536 groups of five tables, and a group's tables take up
 to 50 KiB, so a file of a few MB could make the decoder take gigabytes.
-Two changes bound that:
 
-- The crate uses `image-webp` 0.2.5 with upstream pull request #211
-  (image-rs/image-webp), from the fork `Pikselkroken/image-webp`, pinned
-  by commit. It builds only the groups the picture uses and still checks
-  the others, as libwebp does. A 3.8 MB file of one pixel that names
-  65,536 groups took about 670 MB before; now it takes almost nothing. Go
-  back to crates.io once a release has the fix.
-- A picture can still use all its groups: 65,536 in a 1024x1024 picture
-  with 4x4 blocks. So `image-webp` is held to a memory limit: the working
-  memory checked above, room for the lossy decoder to grow its buffer for
-  the file, and 160 MiB for the tables (`WEBP_TABLE_BYTES`). libwebp's
-  encoder writes at most 2,600 groups, at most 130 MiB of tables. Only the
-  working memory is checked before decoding. The rest is a ceiling that
-  almost no picture comes near, so a small WebP does not need it free. A
-  picture that needs more is valid but refused with a `ValueError`
-  ("libpixlstash does not decode this picture"), and PixlStash holds it
-  as undecodable until the file changes. Pillow needs about 370 MB for the
-  1024x1024 example; here it would take about 670 MB.
+**Known gap.** The crate uses `image-webp` 0.2.5 from crates.io, which
+builds every group a picture names, and its memory limit does not count
+them. A 3.7 MB file of one pixel that names 65,536 groups makes the process
+take about 580 MB, and a crafted file can ask for more, until an allocation
+fails and the process ends. Upstream pull request #211 (image-rs/image-webp)
+fixes this: it builds only the groups a picture uses, as libwebp does, and
+counts the tables against the limit. With it, the limit below holds, and the
+crate moves to the first release that has it.
 
-`test_huffman_tables_stay_within_the_webp_memory_limit` checks both files
-under a 300 MiB limit. Other tests check that each group paints its own
-blocks and that a picture with 2,600 groups still decodes.
+The limit: the working memory checked above, room for the lossy decoder to
+grow its buffer for the file, and 160 MiB for the tables
+(`WEBP_TABLE_BYTES`). libwebp's encoder writes at most 2,600 groups, at most
+130 MiB of tables. Only the working memory is checked before decoding, so a
+small WebP does not need the whole allowance free.
+
+`test_huffman_tables_stay_within_the_webp_memory_limit` checks the two
+files under a memory budget. It is a strict expected failure until the fix
+is released, so it turns red the day `image-webp` gets it. Other tests check
+that each group paints its own blocks and that a picture with 2,600 groups
+still decodes.
 
 Known limits, all on damaged files:
 
@@ -347,6 +345,7 @@ cargo test                                    # the Rust tests, no Python needed
 python native/build.py                        # the C libraries, once
 pip install -r tests/requirements.txt maturin
 maturin develop --release                     # into the active virtual environment
+maturin build --release --locked              # or a wheel, into target/wheels
 python -m pytest tests                        # the parity and chain tests
 python benches/bench_preprocess.py
 ```

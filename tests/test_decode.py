@@ -812,6 +812,12 @@ def test_a_small_webp_decodes_with_little_memory_left(tmp_path, lossless):
 
 
 @linux_only
+# image-webp 0.2.5 builds every group and does not count the tables, so both
+# files abort the process under this budget. strict: once a release has
+# image-rs/image-webp PR #211, these pass and the xfail must go.
+@pytest.mark.xfail(
+    strict=True, reason="image-webp 0.2.5 lacks upstream PR #211 (README)"
+)
 @pytest.mark.parametrize(
     "width, height, groups, outcome",
     [
@@ -824,7 +830,7 @@ def test_huffman_tables_stay_within_the_webp_memory_limit(
     tmp_path, width, height, groups, outcome
 ):
     """Each file is a few MB and names the last of 65,536 Huffman groups.
-    Built in full, the tables take about 670 MB. The one-pixel picture uses
+    Built in full, the tables take about 580 MB. The one-pixel picture uses
     one group, and libwebp builds only that one. The 1024x1024 picture uses
     them all. Pillow opens it, with about 370 MB, but no libwebp encoder
     writes it, so it is refused for the backend to send to Pillow. Under
