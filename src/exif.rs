@@ -284,6 +284,9 @@ pub(crate) fn tiff_ifd0(data: &[u8]) -> Result<(bool, Vec<Entry<'_>>), ()> {
     // The first offset is in the 8-byte header; a shorter block raises.
     let ifd = u32_at(4).ok_or(())? as usize;
     let mut entries: Vec<Entry<'_>> = Vec::new();
+    // One bit per tag stored, so a long directory is not checked entry by
+    // entry for repeats.
+    let mut seen = [0u64; 1024];
     // From here Pillow stops at the first read past the end and keeps the
     // tags it has (`ImageFileDirectory_v2.load` catches the OSError).
     let Some(count) = u16_at(ifd) else {
@@ -301,7 +304,8 @@ pub(crate) fn tiff_ifd0(data: &[u8]) -> Result<(bool, Vec<Entry<'_>>), ()> {
             break;
         };
         // The first entry stored for a tag wins.
-        if entries.iter().any(|e| e.tag == tag) {
+        let (word, bit) = (usize::from(tag) / 64, 1u64 << (tag % 64));
+        if seen[word] & bit != 0 {
             continue;
         }
         let unit: u64 = match kind {
@@ -331,6 +335,7 @@ pub(crate) fn tiff_ifd0(data: &[u8]) -> Result<(bool, Vec<Entry<'_>>), ()> {
         if value.is_empty() {
             continue;
         }
+        seen[word] |= bit;
         entries.push(Entry {
             tag,
             kind,
@@ -762,6 +767,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(empty_first.orientation(), 8);
+    }
+
+    #[test]
+    fn a_directory_with_every_tag_keeps_each_once() {
+        // Tag 0 with more data than the block (skipped, so it does not
+        // count), 65,533 tags once each as BYTE, then a repeat of tag 0
+        // that must lose: 65,535 entries, the most a directory holds.
+        let mut list = vec![(0, 1, u32::MAX, [8, 0, 0, 0])];
+        list.extend((0..u16::MAX - 2).map(|t| (t, 1, 1, [7, 0, 0, 0])));
+        list.push((0, 1, 1, [9, 0, 0, 0]));
+        let block = tiff(false, &list);
+        let (_, entries) = tiff_ifd0(&block).unwrap();
+        assert_eq!(entries.len(), usize::from(u16::MAX) - 2);
+        assert!(
+            entries
+                .iter()
+                .enumerate()
+                .all(|(i, e)| usize::from(e.tag) == i)
+        );
+        assert_eq!(entries[0].value, [7]);
     }
 
     #[test]
