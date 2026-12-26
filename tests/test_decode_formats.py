@@ -260,6 +260,21 @@ def test_an_end_code_early_in_a_frame_reads_on_as_pillow_does():
     assert _assert_same(header + cut + b";", "nothing follows") == "refused"
 
 
+@pytest.mark.parametrize("min_bits", [9, 10, 11, 12])
+def test_a_minimum_code_size_above_8_decodes_as_pillow_does(min_bits):
+    """Pillow's writer starts the codes at 8 bits at most; a GIF may say 12."""
+    r = random.Random(min_bits)
+    # Large enough that the codes widen to 12 bits and the table is cleared;
+    # at 12 the table starts full, so a clear follows every code at any size.
+    width, height = (30, 20) if min_bits == 12 else (200, 150)
+    header = b"GIF89a" + struct.pack("<HH", width, height) + bytes([0xF7, 0, 0])
+    header += bytes(r.randrange(256) for _ in range(768))
+    header += b"," + struct.pack("<HHHH", 0, 0, width, height) + bytes([0, min_bits])
+    indices = [r.choice([0, 1, 200, 255]) for _ in range(width * height)]
+    data = header + _gif_blocks(_gif_lzw(indices, min_bits)) + b";"
+    assert _assert_same(data, f"minimum code size {min_bits}") == "same"
+
+
 def test_gif_is_animated_refuses_what_is_not_a_gif(tmp_path):
     path = tmp_path / "picture.png"
     Image.new("RGB", (2, 2)).save(path)
@@ -683,6 +698,57 @@ def test_old_style_lzw_decodes_as_libtiff_does(size):
         _assert_same(_rgb_strip_tiff(_old_style_lzw(raw), width, height, 5), "old LZW")
         == "same"
     )
+
+
+def _jpeg(raw: bytes, width: int, height: int, subsampling: int) -> bytes:
+    """A whole YCbCr JPEG stream, with its own tables, for one strip or tile."""
+    out = io.BytesIO()
+    Image.frombytes("RGB", (width, height), raw).save(
+        out, "JPEG", quality=90, subsampling=subsampling
+    )
+    return out.getvalue()
+
+
+# Pillow's subsampling option and the matching YCbCrSubSampling tag.
+_SUBSAMPLING = {"4:4:4": (0, [1, 1]), "4:2:2": (1, [2, 1]), "4:2:0": (2, [2, 2])}
+
+
+@pytest.mark.parametrize("sampling", list(_SUBSAMPLING))
+def test_a_ycbcr_jpeg_strip_turns_to_rgb_as_in_pillow(sampling):
+    """Pillow's writer stores JPEG strips as RGB; libjpeg turns a YCbCr one
+    into RGB as libtiff reads it."""
+    subsampling, factors = _SUBSAMPLING[sampling]
+    width, height = 21, 13
+    raw = np.random.default_rng(0).integers(0, 256, width * height * 3, dtype=np.uint8)
+    strip = _jpeg(raw.tobytes(), width, height, subsampling)
+    tags = _rgb_tags(width, height, 7) | {262: (3, [6]), 278: (4, [height])}
+    tags[530] = (3, factors)
+    assert _assert_same(_tiff([strip], tags), f"YCbCr {sampling}") == "same"
+
+
+@pytest.mark.parametrize("compression", ["jpeg", "jpeg-rgb", "tiff_lzw"])
+def test_jpeg_and_lzw_tiles_decode_as_in_pillow(compression):
+    """Tiles past the picture's right and bottom edges. Pillow's writer
+    makes no tiles. An RGB JPEG tile is decoded without colour conversion."""
+    width, height, tile = 40, 24, 16
+    rng = np.random.default_rng(1)
+    tiles = []
+    for _ in range(-(-width // tile) * -(-height // tile)):
+        raw = rng.integers(0, 256, tile * tile * 3, dtype=np.uint8).tobytes()
+        tiles.append(
+            _jpeg(raw, tile, tile, 2 if compression == "jpeg" else 0)
+            if compression.startswith("jpeg")
+            else _libtiff_strip(raw, tile, tile, compression)
+        )
+    tags = {322: (4, [tile]), 323: (4, [tile])}
+    if compression == "jpeg":
+        tags |= _rgb_tags(width, height, 7) | {262: (3, [6]), 530: (3, [2, 2])}
+    elif compression == "jpeg-rgb":
+        tags |= _rgb_tags(width, height, 7)
+    else:
+        tags |= _rgb_tags(width, height, 5)
+    data = _tiff(tiles, tags, tiled=True)
+    assert _assert_same(data, f"{compression} tiles") == "same"
 
 
 def test_a_strip_without_a_byte_count_runs_to_the_end_of_the_file():
