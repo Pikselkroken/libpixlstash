@@ -17,7 +17,7 @@ Pillow and OpenCV give. It links C libraries for HEIC, HEIF and AVIF
 
 ## Already enforced by CI, do not report
 
-rustfmt and clippy warnings; unpinned action references; the release workflow
+rustfmt, clippy and ruff warnings; unpinned action references; the release workflow
 restoring a cache or publishing from anything but a `v*` tag
 (`tests/test_release_workflow.py`).
 
