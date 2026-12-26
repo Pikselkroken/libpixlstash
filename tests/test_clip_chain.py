@@ -13,6 +13,7 @@ Runtime library is the ``onnxruntime`` package's own copy.
 """
 
 import json
+import sys
 from pathlib import Path
 
 import libpixlstash
@@ -213,3 +214,49 @@ def test_a_batch_larger_than_the_export_takes_runs_one_at_a_time(model, tmp_path
     many, errors = model.embed_files(paths, batch=8)
     assert errors == {}
     np.testing.assert_array_equal(many, one)
+
+
+def test_the_cpu_is_the_default_provider(model):
+    assert model.providers == ["CPUExecutionProvider"]
+
+
+def test_a_provider_this_onnx_runtime_lacks_is_logged_and_left_out(
+    model, tmp_path, caplog
+):
+    """As ONNX Runtime's Python API does, the model still opens, on the CPU.
+    No onnxruntime package has had the ROCm provider since 1.23."""
+    path = _flatten_model(tmp_path / "flat.onnx", ["batch", 3, 224, 224])
+    with caplog.at_level("WARNING", logger="libpixlstash"):
+        flat = libpixlstash.ClipImageModel(
+            path, providers=[("ROCMExecutionProvider", {}), "CPUExecutionProvider"]
+        )
+    assert flat.providers == ["CPUExecutionProvider"]
+    assert any("ROCMExecutionProvider" in r.getMessage() for r in caplog.records)
+
+
+def test_an_unknown_provider_is_refused(model, tmp_path):
+    path = _flatten_model(tmp_path / "flat.onnx", ["batch", 3, 224, 224])
+    with pytest.raises(RuntimeError, match="unknown execution provider"):
+        libpixlstash.ClipImageModel(path, providers=["cuda"])
+    with pytest.raises(RuntimeError, match="takes no options"):
+        libpixlstash.ClipImageModel(
+            path, providers=[("CPUExecutionProvider", {"x": 1})]
+        )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="CoreML is macOS only")
+def test_coreml_runs_the_model_close_to_the_cpu(model, tmp_path):
+    """PixlStash's Mac job allows CoreML 1e-2 from the CPU."""
+    paths = sample_files(tmp_path)
+    coreml = libpixlstash.ClipImageModel(
+        clip_file(CLIP_VISUAL_FILE),
+        providers=[
+            ("CoreMLExecutionProvider", {"ModelCacheDirectory": str(tmp_path)}),
+            "CPUExecutionProvider",
+        ],
+    )
+    assert coreml.providers == ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    got, errors = coreml.embed_files(paths)
+    want, _ = model.embed_files(paths)
+    assert errors == {}
+    np.testing.assert_allclose(got, want, atol=1e-2, rtol=0)

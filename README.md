@@ -291,14 +291,46 @@ loads its shared library at run time, once per process; the `onnxruntime`
 package's copy works, and so will a copy shipped beside a Rust binary. The
 API level is that of 1.24, the oldest PixlStash allows. Its threads do not
 spin between runs, because here they would spin while other threads decode.
-Models run on the CPU: `ort` would otherwise let ONNX Runtime pick the most
-efficient device, which on a Mac can be CoreML with none of its settings.
+Models run on the CPU unless the caller names other devices. `ort` would
+otherwise let ONNX Runtime pick the most efficient device, which on a Mac
+can be CoreML with none of its settings.
+
+The caller names devices as ONNX Runtime's execution providers:
+`runtime::Provider` in Rust, and `providers=` on `ClipImageModel` and
+`Wd14Model` in the form ONNX Runtime's `InferenceSession` takes. So
+PixlStash passes the list it builds for its own sessions. The crate takes
+CoreML, CUDA, OpenVINO, ROCm, MIGraphX and the CPU. The CPU always runs
+what the others do not, wherever it is in the list. The `providers` attribute says which are in
+use.
+
+- CoreML gets `ModelFormat` `MLProgram` and `MLComputeUnits` `CPUAndGPU`
+  unless the caller sets them. With its default format, the WD14 tagger
+  fails to load on older ONNX Runtimes, and with 1.32 gives probabilities
+  more than 1e-2 from the CPU's.
+  With CoreML, ONNX Runtime's `MatMulAddFusion` is turned off: with it,
+  Core ML parsed about 1.2 GB of text for 35 to 40 seconds each time the
+  tagger started.
+- If CoreML cannot load a model, the model runs on the CPU, as PixlStash
+  does with the tagger. A provider this ONNX Runtime cannot set up, such as
+  one its build does not have, is left out. Any other failure to load the
+  model is an error. Either way the reason goes to the `libpixlstash` logger in
+  Python, and to `Model::warnings` in Rust.
+- CoreML and MIGraphX compile the model again for each input shape. On
+  them a short batch is padded with zeros to the full batch, or to the
+  number of pictures if that is smaller, and the padding's answers are
+  dropped.
+- ONNX Runtime does not look for CUDA's libraries in the `nvidia-*` wheels.
+  In a Python process, `onnxruntime.preload_dlls()` loads them, and they
+  stay loaded for this crate's sessions in the same process. PixlStash
+  already calls it before its sessions. A Rust program can call
+  `ort::ep::cuda::preload_dylibs` before the first model.
 
 `tests/test_clip_chain.py` checks the vectors against open_clip's reference
 vectors and against the Python task path, within 1e-5.
 `tests/test_wd14_chain.py` checks WD14's probabilities against the Python
 tagger's within 1e-5, and its tags exactly, at thresholds of 0.85, 0.35
-and 0.05.
+and 0.05. On macOS both tests also run the models on CoreML and check its
+answers are within 1e-2 of the CPU's, as PixlStash's Mac job checks them.
 
 `benches/bench_chain.py` times both chains against the Python paths. On 4
 CPU cores, 16 JPEG files, in pictures per second. Four runs on a shared
@@ -321,8 +353,7 @@ Turning off spinning made the most difference: with it on, the Rust chain was
 no faster than Python on camera photos. PixlStash's own Python sessions
 spin, and may gain from the same change.
 
-Not done yet: GPU execution providers chosen by the caller, the other
-models, and PixlStash calling the chains.
+Not done yet: the other models, and PixlStash calling the chains.
 
 ## Why byte for byte
 

@@ -9,6 +9,8 @@ The model is the one the backend downloads to its own model folder; the ONNX
 Runtime library is the ``onnxruntime`` package's own copy.
 """
 
+import sys
+
 import libpixlstash
 import numpy as np
 import pytest
@@ -159,3 +161,25 @@ def test_batches_give_each_picture_its_own_answer_in_place(model, tmp_path):
 def test_a_batch_of_zero_is_a_value_error(model, tmp_path):
     with pytest.raises(ValueError, match="batch"):
         model.probabilities([tmp_path / "x.jpg"], batch=0)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="CoreML is macOS only")
+def test_coreml_runs_the_tagger_close_to_the_cpu(model, python_wd14, tmp_path):
+    """PixlStash's Mac job allows CoreML 1e-2 from the CPU. Seven pictures
+    in batches of three leave a last batch of one, which is padded to three
+    so CoreML does not compile the model again."""
+    paths = sample_files(tmp_path)
+    assert len(paths) % 3 == 1
+    coreml = libpixlstash.Wd14Model(
+        python_wd14.model_path,
+        python_wd14.csv_path,
+        providers=[
+            ("CoreMLExecutionProvider", {"ModelCacheDirectory": str(tmp_path)}),
+            "CPUExecutionProvider",
+        ],
+    )
+    assert coreml.providers == ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    got, errors = coreml.probabilities(paths, batch=3)
+    want, _ = model.probabilities(paths, batch=3)
+    assert errors == {}
+    np.testing.assert_allclose(got, want, atol=1e-2, rtol=0)

@@ -35,7 +35,7 @@ use crate::chain::{ChainError, ClipImage, DEFAULT_BATCH, Wd14};
 use crate::decode::DecodeError;
 use crate::image::{Image, ImageError, ImageView, check_size};
 use crate::prepare::{self, ClipPrepared, PrepareError};
-use crate::runtime::{self, ModelError};
+use crate::runtime::{self, Model, ModelError, Provider};
 use crate::{opencv, orient, pillow, preprocess};
 
 fn value_error(err: ImageError) -> PyErr {
@@ -728,12 +728,49 @@ fn load_onnxruntime(py: Python<'_>, library: PathBuf) -> PyResult<()> {
     no_panic(|| py.detach(|| runtime::load(&library)).map_err(model_error))
 }
 
+/// A ``providers`` list as ONNX Runtime's Python API takes it: names, or
+/// ``(name, options)`` pairs whose values are turned to text with ``str``.
+fn providers(list: Option<Vec<Bound<'_, PyAny>>>) -> PyResult<Vec<Provider>> {
+    list.unwrap_or_default()
+        .into_iter()
+        .map(|entry| {
+            if let Ok(name) = entry.extract::<String>() {
+                return Ok(Provider::new(name, Vec::new()));
+            }
+            let (name, options): (String, Bound<'_, PyDict>) = entry.extract()?;
+            let options = options
+                .iter()
+                .map(|(key, value)| Ok((key.extract::<String>()?, value.str()?.to_string())))
+                .collect::<PyResult<_>>()?;
+            Ok(Provider::new(name, options))
+        })
+        .collect()
+}
+
+/// Log, on the ``libpixlstash`` logger, why a provider `model` was asked
+/// for is not used.
+fn log_warnings(py: Python<'_>, model: &Model) -> PyResult<()> {
+    if model.warnings().is_empty() {
+        return Ok(());
+    }
+    let logger = py
+        .import("logging")?
+        .call_method1("getLogger", ("libpixlstash",))?;
+    for warning in model.warnings() {
+        logger.call_method1("warning", ("%s", warning))?;
+    }
+    Ok(())
+}
+
 /// CLIP's visual model, from a picture's file to its unit-length embedding,
 /// as the image-embedding task makes it. Call ``load_onnxruntime`` first.
 ///
 /// ``path`` is the visual half of Immich's ViT-B-32 export
 /// (``visual/model.onnx``). ``threads`` is ONNX Runtime's thread count for
-/// each batch's run; by default it uses every core.
+/// each batch's run; by default it uses every core. ``providers`` is a list
+/// of execution providers in the form ONNX Runtime's ``InferenceSession``
+/// takes; by default the model runs on the CPU. A provider that cannot be
+/// used is logged on the ``libpixlstash`` logger and left out.
 #[pyclass(frozen)]
 struct ClipImageModel {
     inner: ClipImage,
@@ -742,15 +779,28 @@ struct ClipImageModel {
 #[pymethods]
 impl ClipImageModel {
     #[new]
-    #[pyo3(signature = (path, threads = None))]
-    fn new(py: Python<'_>, path: PathBuf, threads: Option<usize>) -> PyResult<Self> {
+    #[pyo3(signature = (path, threads = None, providers = None))]
+    fn new(
+        py: Python<'_>,
+        path: PathBuf,
+        threads: Option<usize>,
+        providers: Option<Vec<Bound<'_, PyAny>>>,
+    ) -> PyResult<Self> {
         no_panic(|| {
             at_least_one("threads", threads)?;
+            let providers = self::providers(providers)?;
             let inner = py
-                .detach(|| ClipImage::open(&path, threads))
+                .detach(|| ClipImage::open(&path, threads, &providers))
                 .map_err(model_error)?;
+            log_warnings(py, inner.model())?;
             Ok(ClipImageModel { inner })
         })
+    }
+
+    /// The execution providers the model runs on, the CPU last.
+    #[getter]
+    fn providers(&self) -> Vec<&'static str> {
+        self.inner.model().providers().to_vec()
     }
 
     /// The embeddings of the pictures in ``paths``, read as stored (or
@@ -791,7 +841,7 @@ type PictureTags = Option<Vec<String>>;
 ///
 /// ``model`` is its ``model.onnx`` and ``tags`` its ``selected_tags.csv``.
 /// ``threads`` is ONNX Runtime's thread count for each batch's run; by
-/// default it uses every core.
+/// default it uses every core. ``providers`` is as for ``ClipImageModel``.
 #[pyclass(frozen)]
 struct Wd14Model {
     inner: Wd14,
@@ -800,20 +850,29 @@ struct Wd14Model {
 #[pymethods]
 impl Wd14Model {
     #[new]
-    #[pyo3(signature = (model, tags, threads = None))]
+    #[pyo3(signature = (model, tags, threads = None, providers = None))]
     fn new(
         py: Python<'_>,
         model: PathBuf,
         tags: PathBuf,
         threads: Option<usize>,
+        providers: Option<Vec<Bound<'_, PyAny>>>,
     ) -> PyResult<Self> {
         no_panic(|| {
             at_least_one("threads", threads)?;
+            let providers = self::providers(providers)?;
             let inner = py
-                .detach(|| Wd14::open(&model, &tags, threads))
+                .detach(|| Wd14::open(&model, &tags, threads, &providers))
                 .map_err(model_error)?;
+            log_warnings(py, inner.model())?;
             Ok(Wd14Model { inner })
         })
+    }
+
+    /// The execution providers the model runs on, the CPU last.
+    #[getter]
+    fn providers(&self) -> Vec<&'static str> {
+        self.inner.model().providers().to_vec()
     }
 
     /// The general tags' names as the tag file gives them, in the order of

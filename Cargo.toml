@@ -49,8 +49,10 @@ png = "0.18.1"
 # Upstream image-rs/image-webp PR #211 fixes that; move to the first release
 # that has it (tests/test_decode.py's strict xfails say when).
 image-webp = "0.2.5"
-# api-24: ONNX Runtime 1.24, the oldest the backend allows.
-ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "api-24"] }
+# api-24: ONNX Runtime 1.24, the oldest the backend allows. The provider
+# features only compile ort's code that sets each one up; with load-dynamic
+# nothing more is linked or downloaded.
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "api-24", "coreml", "cuda", "migraphx", "openvino", "rocm"] }
 miniz_oxide = "0.9.1"
 
 [profile.release]

@@ -28,7 +28,7 @@ use crate::batch::{Panicked, guarded, parallel_map};
 use crate::decode::{self, DecodeError};
 use crate::image::{ImageError, ImageView};
 use crate::preprocess::{self, CLIP_IMAGE_SIZE};
-use crate::runtime::{Model, ModelError};
+use crate::runtime::{Model, ModelError, Provider};
 
 /// Pictures per model run unless the caller says otherwise. On the CPU a
 /// larger batch is no faster per picture, and WD14 takes about 220 MB more
@@ -111,15 +111,20 @@ impl ClipImage {
 
     const INPUT: [usize; 4] = [1, 3, CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE];
 
-    /// Load the visual model from `path`. ONNX Runtime must be loaded first
+    /// Load the visual model from `path`, to run on `providers` (see
+    /// [`Model::open`]). ONNX Runtime must be loaded first
     /// ([`crate::runtime::load`]).
     ///
     /// # Errors
     ///
     /// The model does not load, or its input is not one 3 x 224 x 224
     /// picture.
-    pub fn open(path: &Path, threads: Option<usize>) -> Result<ClipImage, ModelError> {
-        let model = Model::open(path, threads)?;
+    pub fn open(
+        path: &Path,
+        threads: Option<usize>,
+        providers: &[Provider],
+    ) -> Result<ClipImage, ModelError> {
+        let model = Model::open(path, threads, providers)?;
         let fits = model.input_shape().len() == 4
             && model
                 .input_shape()
@@ -136,6 +141,11 @@ impl ClipImage {
         Ok(ClipImage { model })
     }
 
+    /// The model, to ask which providers it runs on.
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
     /// The unit-length embedding of an RGB picture.
     ///
     /// # Errors
@@ -144,12 +154,12 @@ impl ClipImage {
     /// different number of values.
     pub fn embed<'a>(&self, picture: impl Into<ImageView<'a>>) -> Result<Vec<f32>, ChainError> {
         let input = preprocess::clip_preprocess(picture, false)?;
-        let output = self.run(&[input])?.pop().unwrap_or_default();
+        let output = self.run(&[input], 1)?.pop().unwrap_or_default();
         Self::finish(output)
     }
 
-    fn run(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ModelError> {
-        self.model.run_batch(&Self::INPUT[1..], inputs)
+    fn run(&self, inputs: &[Vec<f32>], batch: usize) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.model.run_batch(&Self::INPUT[1..], inputs, batch)
     }
 
     fn finish(output: Vec<f32>) -> Result<Vec<f32>, ChainError> {
@@ -173,7 +183,7 @@ impl ClipImage {
     /// See [`ChainError`].
     pub fn embed_file(&self, path: &Path, upright: bool) -> Result<Vec<f32>, ChainError> {
         let input = Self::prepare_file(path, upright)?;
-        Self::finish(self.run(&[input])?.pop().unwrap_or_default())
+        Self::finish(self.run(&[input], 1)?.pop().unwrap_or_default())
     }
 
     fn prepare_file(path: &Path, upright: bool) -> Result<Vec<f32>, ChainError> {
@@ -198,12 +208,15 @@ impl ClipImage {
         batch: usize,
         upright: bool,
     ) -> Vec<Result<Vec<f32>, ChainError>> {
+        let batch = batch_size(&self.model, batch);
         batched(
             paths.len(),
             workers,
-            batch_size(&self.model, batch),
+            batch,
             |i| Self::prepare_file(&paths[i], upright),
-            |inputs| self.run(inputs),
+            // A short batch is padded to `batch` on some providers; never
+            // beyond the pictures there are.
+            |inputs| self.run(inputs, batch.min(paths.len())),
             Self::finish,
         )
     }
@@ -225,20 +238,26 @@ impl Wd14 {
     /// and characters (4), which `WD14Service` does not store.
     const GENERAL: &'static str = "0";
 
-    /// Load the model from `model` and its tag list from `tags`. ONNX
-    /// Runtime must be loaded first ([`crate::runtime::load`]).
+    /// Load the model from `model`, to run on `providers` (see
+    /// [`Model::open`]), and its tag list from `tags`. ONNX Runtime must be
+    /// loaded first ([`crate::runtime::load`]).
     ///
     /// # Errors
     ///
     /// The model does not load or does not take one square BGR picture; the
     /// tag file cannot be read, or its header is not `tag_id,name,category`.
-    pub fn open(model: &Path, tags: &Path, threads: Option<usize>) -> Result<Wd14, ModelError> {
+    pub fn open(
+        model: &Path,
+        tags: &Path,
+        threads: Option<usize>,
+        providers: &[Provider],
+    ) -> Result<Wd14, ModelError> {
         let text =
             read_tag_file(tags).map_err(|e| ModelError::new(format!("{}: {e}", tags.display())))?;
         let general =
             general_tags(&text).map_err(|e| ModelError::new(format!("{}: {e}", tags.display())))?;
         let model_path = model;
-        let model = Model::open(model_path, threads)?;
+        let model = Model::open(model_path, threads, providers)?;
         let size = match model.input_shape() {
             [batch, height, width, 3] if (*batch == -1 || *batch == 1) && height == width => {
                 usize::try_from(*height).ok().filter(|&s| s > 0)
@@ -259,6 +278,11 @@ impl Wd14 {
         })
     }
 
+    /// The model, to ask which providers it runs on.
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
     /// The general tags' names as the tag file gives them, in the order of
     /// [`Wd14::probabilities`].
     pub fn general_tags(&self) -> impl ExactSizeIterator<Item = &str> {
@@ -276,11 +300,12 @@ impl Wd14 {
         picture: impl Into<ImageView<'a>>,
     ) -> Result<Vec<f32>, ChainError> {
         let input = preprocess::wd14_preprocess(picture, self.size)?;
-        self.finish(self.run(&[input])?.pop().unwrap_or_default())
+        self.finish(self.run(&[input], 1)?.pop().unwrap_or_default())
     }
 
-    fn run(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ModelError> {
-        self.model.run_batch(&[self.size, self.size, 3], inputs)
+    fn run(&self, inputs: &[Vec<f32>], batch: usize) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.model
+            .run_batch(&[self.size, self.size, 3], inputs, batch)
     }
 
     fn finish(&self, output: Vec<f32>) -> Result<Vec<f32>, ChainError> {
@@ -304,7 +329,7 @@ impl Wd14 {
     /// See [`ChainError`].
     pub fn probabilities_file(&self, path: &Path) -> Result<Vec<f32>, ChainError> {
         let input = self.prepare_file(path)?;
-        self.finish(self.run(&[input])?.pop().unwrap_or_default())
+        self.finish(self.run(&[input], 1)?.pop().unwrap_or_default())
     }
 
     fn prepare_file(&self, path: &Path) -> Result<Vec<f32>, ChainError> {
@@ -323,12 +348,15 @@ impl Wd14 {
         workers: usize,
         batch: usize,
     ) -> Vec<Result<Vec<f32>, ChainError>> {
+        let batch = batch_size(&self.model, batch);
         batched(
             paths.len(),
             workers,
-            batch_size(&self.model, batch),
+            batch,
             |i| self.prepare_file(&paths[i]),
-            |inputs| self.run(inputs),
+            // A short batch is padded to `batch` on some providers; never
+            // beyond the pictures there are.
+            |inputs| self.run(inputs, batch.min(paths.len())),
             |output| self.finish(output),
         )
     }
