@@ -800,12 +800,13 @@ def test_a_deflate_strip_cut_in_its_data_is_refused_as_in_pillow(keep):
         (1, 1, "RGB", "refused"),
         (6, 3, "RGB", "same"),
         (6, 3, "L", "refused"),
+        (2, 3, "L", "refused"),
     ],
 )
 def test_a_jpeg_strip_with_the_wrong_component_count_is_refused_as_in_pillow(
     photometric, samples, mode, outcome
 ):
-    """libtiff wants one JPEG component for grey and three for YCbCr."""
+    """libtiff wants one JPEG component for grey and three for RGB or YCbCr."""
     width, height = 16, 8
     rng = np.random.default_rng(3)
     pixels = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
