@@ -589,7 +589,9 @@ fn reset_exif_orientation(exif: &mut [u8]) -> Option<u16> {
 
 /// pillow-heif's `_get_orientation_xmp(reset=True)`: where the XMP before
 /// its last NUL has a `tiff:Orientation`, every `tiff:Orientation="D"` and
-/// `<tiff:Orientation>D</tiff:Orientation>` is removed from it. Re-encoding
+/// `<tiff:Orientation>D</tiff:Orientation>` is removed from it. The XMP is
+/// rewritten, dropping what follows that NUL, when the orientation is not 1
+/// or the text is not UTF-8, even with no orientation in it. Re-encoding
 /// latin-1 text as UTF-8, which pillow-heif also does, changes no ASCII, so
 /// nothing that reads an orientation sees a difference; it is left out.
 fn reset_xmp_orientation(xmp: &mut Vec<u8>) {
@@ -601,9 +603,8 @@ fn reset_xmp_orientation(xmp: &mut Vec<u8>) {
         return;
     }
     let head = &xmp[..head_len];
-    let Some(found) = first_orientation(head) else {
-        return;
-    };
+    // No orientation reads as 1, as pillow-heif's `xmp_orientation = 1`.
+    let found = first_orientation(head).unwrap_or(1);
     let utf8 = std::str::from_utf8(head).is_ok();
     if utf8 && found == 1 {
         return;
@@ -760,5 +761,10 @@ mod tests {
         let mut one = b"<x tiff:Orientation=\"1\"/>\0tail".to_vec();
         reset_xmp_orientation(&mut one);
         assert_eq!(one, b"<x tiff:Orientation=\"1\"/>\0tail");
+        // Latin-1 text with no orientation is still cut at its last NUL. It
+        // stays latin-1, where pillow-heif re-encodes it as UTF-8.
+        let mut latin1 = b"<x caf\xe9=\"1\"/>\0<x tiff:Orientation=\"6\"/>".to_vec();
+        reset_xmp_orientation(&mut latin1);
+        assert_eq!(latin1, b"<x caf\xe9=\"1\"/>\0");
     }
 }
