@@ -22,7 +22,7 @@
 //! extension.
 
 use crate::Image;
-use crate::decode::{DecodeError, corrupt, large_decode, truncated, with_capacity};
+use crate::decode::{DecodeError, corrupt, index_at, large_decode, truncated, with_capacity};
 use crate::image::check_size;
 
 /// Whether `data` starts like a BMP.
@@ -348,26 +348,15 @@ impl Colour {
                     px.copy_from_slice(&self.lookup[usize::from(v)]);
                 }
             }
-            Layout::Indexed(4) => {
+            Layout::Indexed(bits) => {
                 for (x, px) in out.chunks_exact_mut(3).enumerate() {
-                    let v = src[x / 2] >> (4 * (1 - x % 2)) & 0x0F;
-                    px.copy_from_slice(&self.lookup[usize::from(v)]);
-                }
-            }
-            Layout::Indexed(_) => {
-                for (x, px) in out.chunks_exact_mut(3).enumerate() {
-                    let v = src[x / 8] >> (7 - x % 8) & 1;
+                    let v = index_at(src, x, bits);
                     px.copy_from_slice(&self.lookup[usize::from(v)]);
                 }
             }
             Layout::Bilevel => {
                 for (x, px) in out.chunks_exact_mut(3).enumerate() {
-                    let v = if src[x / 8] >> (7 - x % 8) & 1 != 0 {
-                        255
-                    } else {
-                        0
-                    };
-                    px.fill(v);
+                    px.fill(if index_at(src, x, 1) != 0 { 255 } else { 0 });
                 }
             }
             Layout::Grey => {

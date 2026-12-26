@@ -390,6 +390,14 @@ pub(crate) fn extend_rgb(rgb: &mut Vec<u8>, samples: &[u8], channels: usize) {
     }
 }
 
+/// Pixel `x` of a row packed `bits` (1, 2 or 4) to a sample, first pixel in
+/// the high bits.
+pub(crate) fn index_at(src: &[u8], x: usize, bits: u8) -> u8 {
+    let bits = usize::from(bits);
+    let at = x * bits;
+    src[at / 8] >> (8 - bits - at % 8) & ((1 << bits) - 1)
+}
+
 pub(crate) fn truncated() -> DecodeError {
     corrupt("image file is truncated")
 }

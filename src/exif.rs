@@ -81,8 +81,7 @@ impl Metadata {
         value.as_orientation()
     }
 
-    /// The digit after the first `tiff:Orientation="` or `tiff:Orientation>`,
-    /// as `Image.getexif` searches for it.
+    /// The orientation in the XMP, as `Image.getexif` searches for it.
     fn xmp_orientation(&self) -> Option<u8> {
         // getexif reads info["XML:com.adobe.xmp"] when it is not empty, else
         // info["xmp"].
@@ -90,25 +89,22 @@ impl Metadata {
             Some(text) if !text.is_empty() => text,
             _ => self.xmp.as_ref()?,
         };
-        let needle = b"tiff:Orientation";
-        let mut from = 0;
-        while let Some(at) = find(&xmp[from..], needle) {
-            let rest = &xmp[from + at + needle.len()..];
-            let digit_at = match rest {
-                [b'=', b'"', ..] => 2,
-                [b'>', ..] => 1,
-                _ => {
-                    from += at + 1;
-                    continue;
-                }
-            };
-            match rest.get(digit_at) {
-                Some(d) if d.is_ascii_digit() => return Some(d - b'0'),
-                _ => from += at + 1,
-            }
-        }
-        None
+        first_xmp_orientation(xmp)
     }
+}
+
+/// The digit of the first `tiff:Orientation="D` or `tiff:Orientation>D`.
+pub(crate) fn first_xmp_orientation(xmp: &[u8]) -> Option<u8> {
+    let needle = b"tiff:Orientation";
+    let mut from = 0;
+    while let Some(at) = find(&xmp[from..], needle) {
+        let rest = &xmp[from + at + needle.len()..];
+        match rest {
+            [b'=', b'"', d, ..] | [b'>', d, ..] if d.is_ascii_digit() => return Some(d - b'0'),
+            _ => from += at + 1,
+        }
+    }
+    None
 }
 
 /// A numeric TIFF value, kept as Pillow compares it with the orientations.

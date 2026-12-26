@@ -291,6 +291,45 @@ def test_every_action_is_pinned_and_no_step_caches_or_installs_unhashed_tools():
                     assert re.search(r"@sha256:[0-9a-f]{64}$", image), (name, image)
 
 
+def _uses(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "uses":
+                yield value
+            else:
+                yield from _uses(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _uses(item)
+
+
+def test_every_workflow_and_the_wheel_action_pin_their_actions():
+    """Wrong if any workflow or the wheel action uses an action by tag or
+    branch, or a Docker image by anything but its digest."""
+    github = ROOT / ".github"
+    files = [*(github / "workflows").glob("*.yml"), github / "actions/wheel/action.yml"]
+    seen = set()
+    for path in files:
+        for uses in _uses(yaml.safe_load(path.read_text(encoding="utf-8"))):
+            assert re.fullmatch(
+                r"\./[\w./-]+|[\w.-]+/[\w./-]+@[0-9a-f]{40}"
+                r"|docker://[\w./-]+@sha256:[0-9a-f]{64}",
+                uses,
+            ), (path.name, uses)
+            seen.add(path.name)
+    assert seen >= {"ci.yml", "release.yml", "ai-review.yml", "action.yml"}, seen
+
+
+def test_ci_builds_for_the_macos_the_release_builds_for():
+    release = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))
+    action = yaml.safe_load(
+        (ROOT / ".github/actions/wheel/action.yml").read_text(encoding="utf-8")
+    )
+    build = next(s for s in action["runs"]["steps"] if s["name"] == "Build the wheel")
+    target = release["jobs"]["macos_arm64"]["env"]["MACOSX_DEPLOYMENT_TARGET"]
+    assert build["env"]["MACOSX_DEPLOYMENT_TARGET"] == target
+
+
 def test_every_job_builds_and_publishes_from_the_tagged_tree():
     """Wrong if a checkout takes another ref, a job runs in a container or
     with services the workflow does not pin, or a failure can be ignored."""

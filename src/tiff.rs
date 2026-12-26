@@ -38,8 +38,8 @@
 //! `within_budget`.
 
 use crate::decode::{
-    DecodeError, corrupt, decode_jpeg, decode_jpeg_unconverted, jpeg_size, large_decode, truncated,
-    with_capacity,
+    DecodeError, corrupt, decode_jpeg, decode_jpeg_unconverted, index_at, jpeg_size, large_decode,
+    truncated, with_capacity,
 };
 use crate::exif::{self, Entry};
 use crate::image::check_size;
@@ -376,7 +376,7 @@ impl Unpacker {
         match self.layout {
             Layout::Bilevel { white_is_zero } => {
                 for (x, px) in pixels.enumerate() {
-                    let set = src[x / 8] >> (7 - x % 8) & 1 != 0;
+                    let set = index_at(src, x, 1) != 0;
                     px.fill(if set != white_is_zero { 255 } else { 0 });
                 }
             }
@@ -386,12 +386,9 @@ impl Unpacker {
                 }
             }
             Layout::Grey { bits, invert } => {
-                let per_byte = 8 / usize::from(bits);
-                let mask = (1u8 << bits) - 1;
-                let scale = 255 / mask;
+                let scale = 255 / ((1u8 << bits) - 1);
                 for (x, px) in pixels.enumerate() {
-                    let shift = 8 - usize::from(bits) * (x % per_byte + 1);
-                    let v = (src[x / per_byte] >> shift & mask) * scale;
+                    let v = index_at(src, x, bits) * scale;
                     px.fill(if invert { 255 - v } else { v });
                 }
             }
@@ -412,11 +409,8 @@ impl Unpacker {
                 }
             }
             Layout::Palette { bits, .. } => {
-                let per_byte = 8 / usize::from(bits);
-                let mask = (1u8 << bits) - 1;
                 for (x, px) in pixels.enumerate() {
-                    let shift = 8 - usize::from(bits) * (x % per_byte + 1);
-                    let i = src[x / per_byte] >> shift & mask;
+                    let i = index_at(src, x, bits);
                     px.copy_from_slice(&self.lookup[usize::from(i)]);
                 }
             }
