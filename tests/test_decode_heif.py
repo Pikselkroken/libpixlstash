@@ -152,6 +152,17 @@ def _heif_cases(folder: str) -> list[str]:
         "xmp_tail.heic": b'<x:xmpmeta tiff:Orientation="5"/>\x00tiff:Orientation="7"',
     }.items():
         save(name, picture, quality=80, xmp=xmp)
+    # Text that is not UTF-8, with no orientation before the last NUL and
+    # one after it. pillow-heif's save would cut it at the NUL, so the
+    # latin-1 byte goes in after saving.
+    xmp = b'<x cafe="1"/>\x00<x tiff:Orientation="6"/>'
+    save("xmp_latin1_tail.heic", picture, quality=80, xmp=xmp)
+    path = os.path.join(folder, "xmp_latin1_tail.heic")
+    with open(path, "rb") as file:
+        data = file.read()
+    assert data.count(xmp) == 1
+    with open(path, "wb") as file:
+        file.write(data.replace(xmp, xmp.replace(b"cafe", b"caf\xe9")))
     return names
 
 
@@ -249,7 +260,7 @@ def _compare(path: str) -> str:
 
 def test_every_heif_case_opens_as_in_pillow(heif_files):
     folder, names = heif_files
-    assert len(names) == 42
+    assert len(names) == 43
     outcomes = {name: _compare(os.path.join(folder, name)) for name in names}
     assert set(outcomes.values()) == {"same"}
 
@@ -267,7 +278,12 @@ def test_an_xmp_orientation_pillow_heif_leaves_is_applied(heif_files):
     folder, _ = heif_files
     _, orientation = libpixlstash.read(os.path.join(folder, "xmp_spaced.heic"))
     assert orientation == 8
-    for name in ("xmp_attribute.heic", "xmp_element.heic", "xmp_tail.heic"):
+    for name in (
+        "xmp_attribute.heic",
+        "xmp_element.heic",
+        "xmp_tail.heic",
+        "xmp_latin1_tail.heic",
+    ):
         assert libpixlstash.read(os.path.join(folder, name))[1] == 1, name
 
 
