@@ -74,7 +74,9 @@ impl<'a> Reader<'a> {
 /// Whether a palette is Pillow's "not needed": entry `i` is `(i, i, i)`.
 fn is_grey_ramp(palette: &[u8]) -> bool {
     palette
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .enumerate()
         .all(|(i, p)| usize::from(p[0]) == i && p[0] == p[1] && p[1] == p[2])
 }
@@ -248,7 +250,7 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     match frame.palette {
         Some(palette) => {
             let mut lookup = [[0u8; 3]; 256];
-            for (entry, p) in lookup.iter_mut().zip(palette.chunks_exact(3)) {
+            for (entry, p) in lookup.iter_mut().zip(palette.as_chunks::<3>().0) {
                 *entry = [p[0], p[1], p[2]];
             }
             rgb.extend(indices.iter().flat_map(|&i| lookup[usize::from(i)]));

@@ -259,7 +259,7 @@ fn horizontal<const CN: usize, const LANES: usize>(
     let mut out = vec![0u8; out_width * rows * CN];
     for (yy, out_line) in out.chunks_exact_mut(out_width * CN).enumerate() {
         let line = src.row(yy + offset);
-        for (xx, out_px) in out_line.chunks_exact_mut(CN).enumerate() {
+        for (xx, out_px) in out_line.as_chunks_mut::<CN>().0.iter_mut().enumerate() {
             let (xmin, xmax) = coeffs.bounds[xx];
             let start = xmin * CN;
             let n = used[xx];
@@ -276,7 +276,7 @@ fn horizontal<const CN: usize, const LANES: usize>(
                 // row: sum tap by tap, as Pillow does.
                 let k = &coeffs.weights[xx * coeffs.ksize..xx * coeffs.ksize + xmax];
                 let pixels = &line[start..start + xmax * CN];
-                for (px, &w) in pixels.chunks_exact(CN).zip(k) {
+                for (px, &w) in pixels.as_chunks::<CN>().0.iter().zip(k) {
                     for c in 0..CN {
                         ss[c] = ss[c].wrapping_add(i32::from(px[c]) * w);
                     }
@@ -479,7 +479,7 @@ fn muldiv255(a: u32, b: u32) -> u8 {
 /// `convert("L")` makes it (`rgb2l`): ITU-R 601-2 luma in 16-bit fixed
 /// point, rounded.
 pub(crate) fn rgb_row_to_grey(row: &[u8], out: &mut Vec<u8>) {
-    out.extend(row.chunks_exact(3).map(|p| {
+    out.extend(row.as_chunks::<3>().0.iter().map(|p| {
         let l = u32::from(p[0]) * 19595 + u32::from(p[1]) * 38470 + u32::from(p[2]) * 7471;
         ((l + 0x8000) >> 16) as u8
     }));
@@ -487,7 +487,7 @@ pub(crate) fn rgb_row_to_grey(row: &[u8], out: &mut Vec<u8>) {
 
 /// RGBA to Pillow's premultiplied RGBa (`rgbA2rgba`), in place.
 fn premultiply(data: &mut [u8]) {
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         let alpha = u32::from(px[3]);
         for v in &mut px[..3] {
             *v = muldiv255(u32::from(*v), alpha);
@@ -497,7 +497,7 @@ fn premultiply(data: &mut [u8]) {
 
 /// RGBa back to RGBA (`rgba2rgbA`), in place.
 fn unpremultiply(data: &mut [u8]) {
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         let alpha = u32::from(px[3]);
         if alpha == 0 || alpha == 255 {
             continue;

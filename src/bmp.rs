@@ -293,7 +293,7 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
             for (i, row) in indices.chunks_exact(width).enumerate() {
                 let y = if top_down { i } else { height - 1 - i };
                 let out = &mut rgb[y * width * 3..(y + 1) * width * 3];
-                for (px, &v) in out.chunks_exact_mut(3).zip(row) {
+                for (px, &v) in out.as_chunks_mut::<3>().0.iter_mut().zip(row) {
                     px.copy_from_slice(&colour.index(v));
                 }
             }
@@ -340,11 +340,15 @@ impl Colour {
         }
     }
 
+    // shortcut: the indexed and bilevel loops keep chunks_exact_mut(3) to stay
+    // clear of an open branch that rewrites them, convert them once it lands.
+    // unknown_lints: clippy before 0.1.100 does not know this lint.
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     fn row(&self, src: &[u8], out: &mut [u8]) {
         let width = out.len() / 3;
         match self.layout {
             Layout::Indexed(8) => {
-                for (px, &v) in out.chunks_exact_mut(3).zip(src) {
+                for (px, &v) in out.as_chunks_mut::<3>().0.iter_mut().zip(src) {
                     px.copy_from_slice(&self.lookup[usize::from(v)]);
                 }
             }
@@ -360,14 +364,16 @@ impl Colour {
                 }
             }
             Layout::Grey => {
-                for (px, &v) in out.chunks_exact_mut(3).zip(src) {
+                for (px, &v) in out.as_chunks_mut::<3>().0.iter_mut().zip(src) {
                     px.fill(v);
                 }
             }
             Layout::Bytes { bytes, r, g, b } => {
                 let (r, g, b) = (usize::from(r), usize::from(g), usize::from(b));
                 for (px, s) in out
-                    .chunks_exact_mut(3)
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
                     .zip(src.chunks_exact(usize::from(bytes)))
                 {
                     px.copy_from_slice(&[s[r], s[g], s[b]]);
@@ -376,7 +382,12 @@ impl Colour {
             Layout::Packed16 { green_bits } => {
                 let red_shift = 5 + u32::from(green_bits);
                 let green_max = (1u32 << green_bits) - 1;
-                for (px, s) in out.chunks_exact_mut(3).zip(src.chunks_exact(2)) {
+                for (px, s) in out
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<2>().0)
+                {
                     let v = u32::from(u16::from_le_bytes([s[0], s[1]]));
                     px.copy_from_slice(&[
                         ((v >> red_shift & 31) * 255 / 31) as u8,

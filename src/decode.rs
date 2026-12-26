@@ -385,7 +385,13 @@ pub(crate) fn corrupt(error: impl fmt::Display) -> DecodeError {
 pub(crate) fn extend_rgb(rgb: &mut Vec<u8>, samples: &[u8], channels: usize) {
     match channels {
         3 => rgb.extend_from_slice(samples),
-        4 => rgb.extend(samples.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]])),
+        4 => rgb.extend(
+            samples
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2]]),
+        ),
         _ => rgb.extend(samples.iter().flat_map(|&v| [v, v, v])),
     }
 }
