@@ -122,12 +122,7 @@ pub fn resize_area<'a>(
     width: usize,
     height: usize,
 ) -> Result<Image, ImageError> {
-    let src = src.into();
-    if (width, height) == (src.width(), src.height()) {
-        check_size(width, height)?;
-        return Ok(src.to_image());
-    }
-    resize_area_rows(&src, width, height)
+    resize_area_rows(&src.into(), width, height)
 }
 
 /// [`resize_area`] for a source read row by row, which need never exist
@@ -187,6 +182,9 @@ pub(crate) fn resize_area_rows<R: Rows>(
 /// `resizeAreaFast_<uchar, int>`: the source is shrunk by whole numbers.
 ///
 /// Its sums are integers, so the order of the additions does not matter.
+/// OpenCV also handles partial blocks at the right and bottom edges, for a
+/// size it computed from scale factors. Here the scale is the exact ratio
+/// of two sizes, so every block is whole and that code is left out.
 fn area_fast<R: Rows>(
     src: &R,
     width: usize,
@@ -195,10 +193,12 @@ fn area_fast<R: Rows>(
     scale_y: usize,
 ) -> Image {
     let cn = src.channels();
-    let (sw, sh) = (src.width() * cn, src.height());
+    debug_assert_eq!(
+        (src.width(), src.height()),
+        (width * scale_x, height * scale_y)
+    );
     let area = scale_x * scale_y;
     let scale = 1.0f32 / area as f32;
-    let dwidth1 = (src.width() / scale_x) * cn;
     let dw = width * cn;
     let xofs: Vec<usize> = (0..dw).map(|i| scale_x * (i / cn) * cn + i % cn).collect();
     // OpenCV's vector op: 2 x 2 blocks of 1, 3 or 4 channels, with rounding.
@@ -209,21 +209,15 @@ fn area_fast<R: Rows>(
     for dy in 0..height {
         let d = &mut out[dy * dw..(dy + 1) * dw];
         let sy0 = dy * scale_y;
-        if sy0 >= sh {
-            continue; // the row stays 0
-        }
-        // The block's rows; fewer at the bottom edge.
         let rows: Vec<&[u8]> = scratch
             .iter_mut()
-            .take(scale_y.min(sh - sy0))
             .enumerate()
             .map(|(i, s)| src.row(sy0 + i, s))
             .collect();
-        let w = if sy0 + scale_y <= sh { dwidth1 } else { 0 };
         let mut dx = 0;
-        if fast_mode && w > 0 {
+        if fast_mode {
             let (r0, r1) = (rows[0], rows[1]);
-            while dx < w {
+            while dx < dw {
                 let index = (dx / cn) * cn * 2 + dx % cn;
                 let s = u32::from(r0[index])
                     + u32::from(r0[index + cn])
@@ -233,7 +227,7 @@ fn area_fast<R: Rows>(
                 dx += 1;
             }
         }
-        while dx < w {
+        while dx < dw {
             let base = xofs[dx];
             let mut sum = 0i32;
             for row in &rows {
@@ -243,25 +237,6 @@ fn area_fast<R: Rows>(
                 }
             }
             d[dx] = saturate_u8(sum as f32 * scale);
-            dx += 1;
-        }
-        while dx < dw {
-            // The partial blocks at the right and bottom edges.
-            let sx0 = xofs[dx];
-            let mut sum = 0i32;
-            let mut count = 0i32;
-            for row in &rows {
-                let mut sx = 0;
-                while sx < scale_x * cn {
-                    if sx0 + sx >= sw {
-                        break;
-                    }
-                    sum = sum.wrapping_add(i32::from(row[sx0 + sx]));
-                    count += 1;
-                    sx += cn;
-                }
-            }
-            d[dx] = saturate_u8(sum as f32 / count as f32);
             dx += 1;
         }
     }

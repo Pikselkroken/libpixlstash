@@ -1,7 +1,8 @@
 version: 2
 updates:
   - package-ecosystem: "github-actions"
-    directory: "/"
+    # The composite action pins its own actions.
+    directories: ["/", "/.github/actions/wheel"]
     schedule:
       interval: "weekly"
     # A week for a bad release to be found and pulled before a PR offers it.

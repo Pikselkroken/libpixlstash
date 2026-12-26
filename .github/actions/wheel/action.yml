@@ -40,7 +40,7 @@ runs:
       with:
         path: ~/.cache/libpixlstash-wheel
         # This file is in the key too: it holds the build tools' versions.
-        key: libpixlstash-wheel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/wheel/action.yml', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'pyproject.toml', 'src/**', 'native/**', 'README.md', 'THIRD_PARTY_NOTICES*', 'LICENSE*') }}
+        key: libpixlstash-wheel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/wheel/action.yml', 'Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'build.rs', 'pyproject.toml', 'src/**', 'native/**', 'README.md', 'THIRD_PARTY_NOTICES*', 'LICENSE*') }}
 
     - name: Refuse a runner this does not build for
       if: >-
@@ -78,7 +78,7 @@ runs:
     - name: Set up MSVC (Windows)
       if: steps.restore.outputs.cache-hit != 'true' && runner.os == 'Windows'
       shell: pwsh
-      run: | # zizmor: ignore[github-env] vcvars64.bat output, see above
+      run: |
         $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
         if (-not $vs) { throw "no Visual Studio with the C++ tools" }
         $before = @{}
@@ -102,6 +102,9 @@ runs:
     - name: Build the wheel
       if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
+      # The release workflow's macOS target; only Apple's tools read it.
+      env:
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
       run: |
         set -euo pipefail
         rm -rf ~/.cache/libpixlstash-wheel

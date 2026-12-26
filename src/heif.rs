@@ -27,7 +27,7 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use crate::decode::{DecodeError, corrupt, extend_rgb, large_decode, with_capacity};
-use crate::exif::Metadata;
+use crate::exif::{Metadata, first_xmp_orientation as first_orientation};
 use crate::image::{Image, check_size};
 
 /// libheif's `struct heif_error`, returned by value.
@@ -667,24 +667,6 @@ fn remove(text: &[u8], matched: impl Fn(&[u8]) -> usize) -> Vec<u8> {
         }
     }
     out
-}
-
-/// The digit of the first `tiff:Orientation="D` or `tiff:Orientation>D`.
-fn first_orientation(text: &[u8]) -> Option<u8> {
-    let needle = b"tiff:Orientation";
-    let mut from = 0;
-    while let Some(at) = text[from..].windows(needle.len()).position(|w| w == needle) {
-        let rest = &text[from + at + needle.len()..];
-        let digit = match rest {
-            [b'=', b'"', d, ..] | [b'>', d, ..] if d.is_ascii_digit() => Some(d - b'0'),
-            _ => None,
-        };
-        if digit.is_some() {
-            return digit;
-        }
-        from += at + 1;
-    }
-    None
 }
 
 fn check(error: HeifError) -> Result<(), DecodeError> {
