@@ -342,7 +342,8 @@ impl Colour {
 
     // shortcut: the indexed and bilevel loops keep chunks_exact_mut(3) to stay
     // clear of an open branch that rewrites them, convert them once it lands.
-    #[allow(clippy::chunks_exact_to_as_chunks)]
+    // unknown_lints: clippy before 0.1.100 does not know this lint.
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     fn row(&self, src: &[u8], out: &mut [u8]) {
         let width = out.len() / 3;
         match self.layout {
