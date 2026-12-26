@@ -793,6 +793,37 @@ def test_a_deflate_strip_cut_in_its_data_is_refused_as_in_pillow(keep):
     assert _assert_same(data, f"{keep} of the strip") == "refused"
 
 
+@pytest.mark.parametrize(
+    ("photometric", "samples", "mode", "outcome"),
+    [
+        (1, 1, "L", "same"),
+        (1, 1, "RGB", "refused"),
+        (6, 3, "RGB", "same"),
+        (6, 3, "L", "refused"),
+    ],
+)
+def test_a_jpeg_strip_with_the_wrong_component_count_is_refused_as_in_pillow(
+    photometric, samples, mode, outcome
+):
+    """libtiff wants one JPEG component for grey and three for YCbCr."""
+    width, height = 16, 8
+    rng = np.random.default_rng(3)
+    pixels = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+    out = io.BytesIO()
+    Image.fromarray(pixels).convert(mode).save(out, "JPEG")
+    tags = {
+        256: (4, [width]),
+        257: (4, [height]),
+        258: (3, [8] * samples),
+        259: (3, [7]),
+        262: (3, [photometric]),
+        277: (3, [samples]),
+        278: (4, [height]),
+    }
+    data = _tiff([out.getvalue()], tags)
+    assert _assert_same(data, f"{photometric} with {mode} JPEG") == outcome
+
+
 _MEASURED = """
 import json, resource, sys, time
 resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))

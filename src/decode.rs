@@ -423,8 +423,9 @@ fn decode_jpeg_as(data: &[u8], convert: bool) -> Result<Image, DecodeError> {
     }
 }
 
-/// A JPEG's size from its frame header, without decoding it.
-pub(crate) fn jpeg_size(data: &[u8]) -> Result<(usize, usize), DecodeError> {
+/// A JPEG's size and component count from its frame header, without
+/// decoding it.
+pub(crate) fn jpeg_size(data: &[u8]) -> Result<(usize, usize, usize), DecodeError> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::options::DecoderOptions;
 
@@ -433,9 +434,14 @@ pub(crate) fn jpeg_size(data: &[u8]) -> Result<(usize, usize), DecodeError> {
         .set_max_height(usize::from(u16::MAX));
     let mut decoder = JpegDecoder::new_with_options(Cursor::new(data), options);
     decoder.decode_headers().map_err(corrupt)?;
-    decoder
+    let (width, height) = decoder
         .dimensions()
-        .ok_or_else(|| corrupt("no frame header"))
+        .ok_or_else(|| corrupt("no frame header"))?;
+    let components = decoder
+        .input_colorspace()
+        .ok_or_else(|| corrupt("no frame header"))?
+        .num_components();
+    Ok((width, height, components))
 }
 
 fn decode_jpeg_with(data: &[u8], strict: bool, convert: bool) -> Result<Image, DecodeError> {
