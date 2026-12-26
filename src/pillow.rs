@@ -139,12 +139,18 @@ struct Coefficients {
     weights: Vec<i32>,
 }
 
-/// Pillow's `precompute_coeffs` followed by `normalize_coeffs_8bpc`.
+/// Pillow's `precompute_coeffs` followed by `normalize_coeffs_8bpc`, for the
+/// `out_len` output positions from `out0` of an output `out_size` long.
+///
+/// Each position's weights depend only on its own index, so a part of the
+/// output gets the same weights as the whole.
 fn precompute_coeffs(
     in_size: usize,
     in0: f32,
     in1: f32,
     out_size: usize,
+    out0: usize,
+    out_len: usize,
     filter: Filter,
 ) -> Coefficients {
     // `in1 - in0` is a float subtraction in Pillow, widened afterwards.
@@ -154,10 +160,10 @@ fn precompute_coeffs(
     let ksize = support.ceil() as usize * 2 + 1;
     let inv_filterscale = 1.0 / filterscale;
 
-    let mut bounds = Vec::with_capacity(out_size);
-    let mut weights = vec![0i32; out_size * ksize];
+    let mut bounds = Vec::with_capacity(out_len);
+    let mut weights = vec![0i32; out_len * ksize];
     let mut k = vec![0f64; ksize];
-    for xx in 0..out_size {
+    for xx in out0..out0 + out_len {
         let center = f64::from(in0) + (xx as f64 + 0.5) * scale;
         // C's `(int)` truncates towards zero; so does `as`.
         let xmin = ((center - support + 0.5) as i64).max(0);
@@ -180,7 +186,7 @@ fn precompute_coeffs(
         }
         let one = f64::from(1u32 << PRECISION_BITS);
         for (x, &w) in k.iter().enumerate() {
-            weights[xx * ksize + x] = if w < 0.0 {
+            weights[(xx - out0) * ksize + x] = if w < 0.0 {
                 (-0.5 + w * one) as i32
             } else {
                 (0.5 + w * one) as i32
@@ -329,19 +335,65 @@ pub fn resize<'a>(
     height: usize,
     filter: Filter,
 ) -> Result<Image, ImageError> {
+    resize_crop(src, width, height, (0, 0, width, height), filter)
+}
+
+/// [`resize`] followed by a crop to `(left, top, crop_width, crop_height)`,
+/// with only the cropped part computed. A strip resized to a side of a million
+/// costs no more than its crop.
+///
+/// # Errors
+///
+/// [`ImageError::Size`] for a zero or oversized crop, or a crop outside
+/// `width` x `height`.
+pub(crate) fn resize_crop<'a>(
+    src: impl Into<ImageView<'a>>,
+    width: usize,
+    height: usize,
+    crop: (usize, usize, usize, usize),
+    filter: Filter,
+) -> Result<Image, ImageError> {
     let src = src.into();
-    check_size(width, height)?;
+    check_crop(width, height, crop)?;
     if (width, height) == (src.width(), src.height()) {
-        return Ok(src.to_image());
+        let (left, top, cw, ch) = crop;
+        let whole = src.to_image();
+        if (cw, ch) == (width, height) {
+            return Ok(whole);
+        }
+        return Ok(whole.crop(left, top, cw, ch));
     }
     if src.channels() != 4 {
-        return resample(src, width, height, filter);
+        return resample_with(src, width, height, crop, filter, Isa::detect());
     }
     let mut premultiplied = src.to_image();
     premultiply(premultiplied.data_mut());
-    let mut out = resample(&premultiplied, width, height, filter)?;
+    // Unpremultiplying is per pixel, so doing it after the crop is the same.
+    let mut out = resample_with(
+        premultiplied.view(),
+        width,
+        height,
+        crop,
+        filter,
+        Isa::detect(),
+    )?;
     unpremultiply(out.data_mut());
     Ok(out)
+}
+
+/// Refuse a crop that is zero, oversized or outside `width` x `height`.
+fn check_crop(
+    width: usize,
+    height: usize,
+    (left, top, cw, ch): (usize, usize, usize, usize),
+) -> Result<(), ImageError> {
+    check_size(cw, ch)?;
+    if left.checked_add(cw).is_none_or(|r| r > width)
+        || top.checked_add(ch).is_none_or(|b| b > height)
+    {
+        return Err(ImageError::Size { width, height });
+    }
+    Ok(())
 }
 
 /// Resize `src` with nearest neighbour, as Pillow's `Image.resize` does for
@@ -357,10 +409,29 @@ pub fn resize_nearest<'a>(
     width: usize,
     height: usize,
 ) -> Result<Image, ImageError> {
+    resize_nearest_crop(src, width, height, (0, 0, width, height))
+}
+
+/// [`resize_nearest`] followed by a crop, as [`resize_crop`] is for
+/// [`resize`].
+///
+/// # Errors
+///
+/// As [`resize_crop`].
+pub(crate) fn resize_nearest_crop<'a>(
+    src: impl Into<ImageView<'a>>,
+    width: usize,
+    height: usize,
+    (left, top, cw, ch): (usize, usize, usize, usize),
+) -> Result<Image, ImageError> {
     let src = src.into();
-    check_size(width, height)?;
+    check_crop(width, height, (left, top, cw, ch))?;
     if (width, height) == (src.width(), src.height()) {
-        return Ok(src.to_image());
+        let whole = src.to_image();
+        if (cw, ch) == (width, height) {
+            return Ok(whole);
+        }
+        return Ok(whole.crop(left, top, cw, ch));
     }
     // `_resize` builds an affine scale from the float box, and
     // `ImagingScaleAffine` steps through it by adding, not multiplying: the
@@ -368,32 +439,34 @@ pub fn resize_nearest<'a>(
     let a0 = f64::from(src.width() as f32) / width as f64;
     let a4 = f64::from(src.height() as f32) / height as f64;
     let coord = |v: f64| if v < 0.0 { -1 } else { v as i64 };
-    let mut xintab = vec![None; width];
+    // The sums run from the first column and row, but only the crop's are kept.
+    let mut xintab = vec![None; cw];
     let mut xo = a0 * 0.5;
-    for slot in &mut xintab {
+    for x in 0..left + cw {
         let xin = coord(xo);
-        if xin >= 0 && (xin as usize) < src.width() {
-            *slot = Some(xin as usize);
+        if x >= left && xin >= 0 && (xin as usize) < src.width() {
+            xintab[x - left] = Some(xin as usize);
         }
         xo += a0;
     }
     let cn = src.channels();
-    let mut out = vec![0u8; width * height * cn];
+    let mut out = vec![0u8; cw * ch * cn];
     let mut yo = a4 * 0.5;
-    for y in 0..height {
+    for y in 0..top + ch {
         let yi = coord(yo);
-        if yi >= 0 && (yi as usize) < src.height() {
+        if y >= top && yi >= 0 && (yi as usize) < src.height() {
             let row = src.row(yi as usize);
+            let y = y - top;
             for (x, xin) in xintab.iter().enumerate() {
                 if let Some(xin) = xin {
-                    out[(y * width + x) * cn..(y * width + x + 1) * cn]
+                    out[(y * cw + x) * cn..(y * cw + x + 1) * cn]
                         .copy_from_slice(&row[xin * cn..(xin + 1) * cn]);
                 }
             }
         }
         yo += a4;
     }
-    Ok(Image::from_parts(width, height, cn, out))
+    Ok(Image::from_parts(cw, ch, cn, out))
 }
 
 /// Pillow's `MULDIV255`: `a * b / 255`, rounded, in integers.
@@ -447,18 +520,34 @@ pub fn resample<'a>(
     height: usize,
     filter: Filter,
 ) -> Result<Image, ImageError> {
-    resample_with(src.into(), width, height, filter, Isa::detect())
+    resample_with(
+        src.into(),
+        width,
+        height,
+        (0, 0, width, height),
+        filter,
+        Isa::detect(),
+    )
 }
 
-/// [`resample`] with the kernels of `isa`, so the tests can run both builds.
+/// [`resample`] with the kernels of `isa`, so the tests can run both builds,
+/// computing only the `(left, top, crop_width, crop_height)` part of the
+/// output.
+///
+/// The passes and their order are chosen for the whole output, as Pillow
+/// does: the intermediate image is clipped to 8 bits, so the order changes
+/// the bytes. Within a pass each output column or row depends only on its
+/// own weights, so the crop's are the same as in the whole.
 fn resample_with(
     src: ImageView<'_>,
     width: usize,
     height: usize,
+    crop: (usize, usize, usize, usize),
     filter: Filter,
     isa: Isa,
 ) -> Result<Image, ImageError> {
-    check_size(width, height)?;
+    check_crop(width, height, crop)?;
+    let (left, top, cw, ch) = crop;
     // Pillow's default box is the whole image, as floats.
     let bbox = [0f32, 0f32, src.width() as f32, src.height() as f32];
     let (in_w, in_h) = (src.width() as i64, src.height() as i64);
@@ -472,25 +561,27 @@ fn resample_with(
     let horizontal_first = !((in_h - out_h) > 0 && (in_h - out_h) > (in_w - out_w) * 2);
 
     let mut vertical = None;
-    if (need_horizontal && horizontal_first) || need_vertical {
+    if need_vertical {
         vertical = Some(precompute_coeffs(
             src.height(),
             bbox[1],
             bbox[3],
             height,
+            top,
+            ch,
             filter,
         ));
     }
-    let mut ybox_first = 0;
-    let mut ybox_last = src.height();
+    // With no vertical pass the output rows are the source rows.
+    let mut ybox_first = top;
+    let mut ybox_last = top + ch;
     let mut horizontal = None;
     if need_horizontal {
-        if horizontal_first {
-            let v = vertical.as_mut().expect("computed above");
+        if horizontal_first && let Some(v) = vertical.as_mut() {
             // The first and last rows the vertical pass reads; the horizontal
             // pass skips the rest.
             ybox_first = v.bounds[0].0;
-            let (last_min, last_len) = v.bounds[height - 1];
+            let (last_min, last_len) = v.bounds[ch - 1];
             ybox_last = last_min + last_len;
             for bound in &mut v.bounds {
                 bound.0 -= ybox_first;
@@ -501,6 +592,8 @@ fn resample_with(
             bbox[0],
             bbox[2],
             width,
+            left,
+            cw,
             filter,
         ));
     }
@@ -510,7 +603,7 @@ fn resample_with(
         if let Some(h) = &horizontal {
             current = Some(resample_horizontal(
                 src,
-                width,
+                cw,
                 ybox_first,
                 ybox_last - ybox_first,
                 h,
@@ -521,7 +614,7 @@ fn resample_with(
             let v = vertical.as_ref().expect("computed above");
             current = Some(resample_vertical(
                 current.as_ref().map_or(src, Image::view),
-                height,
+                ch,
                 v,
                 isa,
             ));
@@ -529,14 +622,21 @@ fn resample_with(
     } else {
         if need_vertical {
             let v = vertical.as_ref().expect("computed above");
-            current = Some(resample_vertical(src, height, v, isa));
+            current = Some(resample_vertical(src, ch, v, isa));
         }
         if let Some(h) = &horizontal {
             let input = current.as_ref().map_or(src, Image::view);
-            current = Some(resample_horizontal(input, width, 0, height, h, isa));
+            current = Some(resample_horizontal(input, cw, 0, ch, h, isa));
         }
     }
-    Ok(current.unwrap_or_else(|| src.to_image()))
+    // A side no pass resized still has the source's length: crop it here.
+    let out = current.unwrap_or_else(|| src.to_image());
+    if (out.width(), out.height()) == (cw, ch) {
+        return Ok(out);
+    }
+    let x = if out.width() == cw { 0 } else { left };
+    let y = if out.height() == ch { 0 } else { top };
+    Ok(out.crop(x, y, cw, ch))
 }
 
 #[cfg(test)]
@@ -569,12 +669,59 @@ mod tests {
                 Filter::Lanczos,
             ] {
                 assert_eq!(
-                    resample_with(img.view(), ow, oh, filter, Isa::portable()).unwrap(),
-                    resample_with(img.view(), ow, oh, filter, Isa::detect()).unwrap(),
+                    resample_with(img.view(), ow, oh, (0, 0, ow, oh), filter, Isa::portable())
+                        .unwrap(),
+                    resample_with(img.view(), ow, oh, (0, 0, ow, oh), filter, Isa::detect())
+                        .unwrap(),
                     "{w}x{h}x{cn} to {ow}x{oh} {filter:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_crop_is_the_same_as_cropping_the_whole_resize() {
+        let mut s = 7u32;
+        // Horizontal first, vertical first, and one side left as it is.
+        for &(w, h, cn, ow, oh, crop) in &[
+            (40, 1, 3, 1792, 224, (784, 0, 224, 224)),
+            (1, 30, 4, 224, 6720, (0, 3248, 224, 224)),
+            (50, 60, 1, 13, 70, (2, 5, 7, 11)),
+            (300, 41, 3, 31, 7, (9, 1, 5, 3)),
+            (50, 60, 3, 40, 7, (4, 1, 30, 5)),
+            (20, 30, 4, 20, 9, (3, 2, 10, 5)),
+            (20, 30, 3, 9, 30, (1, 4, 6, 20)),
+            (20, 30, 3, 20, 30, (5, 6, 7, 8)),
+        ] {
+            let data = (0..w * h * cn)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (s >> 24) as u8
+                })
+                .collect();
+            let img = Image::new(w, h, cn, data).unwrap();
+            let (l, t, cw, ch) = crop;
+            for filter in [Filter::Box, Filter::Bicubic, Filter::Lanczos] {
+                assert_eq!(
+                    resize_crop(&img, ow, oh, crop, filter).unwrap(),
+                    resize(&img, ow, oh, filter).unwrap().crop(l, t, cw, ch),
+                    "{w}x{h}x{cn} to {ow}x{oh} {crop:?} {filter:?}"
+                );
+            }
+            assert_eq!(
+                resize_nearest_crop(&img, ow, oh, crop).unwrap(),
+                resize_nearest(&img, ow, oh).unwrap().crop(l, t, cw, ch),
+                "nearest {w}x{h}x{cn} to {ow}x{oh} {crop:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crop_outside_the_output_is_refused() {
+        let img = Image::filled(4, 4, 1, 0).unwrap();
+        assert!(resize_crop(&img, 8, 8, (5, 0, 4, 4), Filter::Bicubic).is_err());
+        assert!(resize_nearest_crop(&img, 8, 8, (0, usize::MAX, 1, 1)).is_err());
+        assert!(resize_crop(&img, 8, 8, (0, 0, 0, 4), Filter::Bicubic).is_err());
     }
 
     #[test]
