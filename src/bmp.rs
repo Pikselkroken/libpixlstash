@@ -340,6 +340,9 @@ impl Colour {
         }
     }
 
+    // shortcut: the indexed and bilevel loops keep chunks_exact_mut(3) to stay
+    // clear of an open branch that rewrites them, convert them once it lands.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn row(&self, src: &[u8], out: &mut [u8]) {
         let width = out.len() / 3;
         match self.layout {
@@ -349,19 +352,19 @@ impl Colour {
                 }
             }
             Layout::Indexed(4) => {
-                for (x, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                for (x, px) in out.chunks_exact_mut(3).enumerate() {
                     let v = src[x / 2] >> (4 * (1 - x % 2)) & 0x0F;
                     px.copy_from_slice(&self.lookup[usize::from(v)]);
                 }
             }
             Layout::Indexed(_) => {
-                for (x, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                for (x, px) in out.chunks_exact_mut(3).enumerate() {
                     let v = src[x / 8] >> (7 - x % 8) & 1;
                     px.copy_from_slice(&self.lookup[usize::from(v)]);
                 }
             }
             Layout::Bilevel => {
-                for (x, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                for (x, px) in out.chunks_exact_mut(3).enumerate() {
                     let v = if src[x / 8] >> (7 - x % 8) & 1 != 0 {
                         255
                     } else {
