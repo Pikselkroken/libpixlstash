@@ -159,10 +159,10 @@ fn raw_profile_to_bytes(text: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// The orientation tag of IFD0, as Pillow's `Exif.load` reads it: `Ok(None)`
-/// when the block parses without one, `Err` where Pillow raises.
-fn ifd0_orientation(block: &[u8]) -> Result<Option<Number>, ()> {
-    // re.sub(b"^(Exif\x00\x00){1,2}", b"", data)
+/// The block after at most two leading `Exif\0\0`, as `Exif.load` strips
+/// them: `re.sub(b"^(Exif\x00\x00){1,2}", b"", data)`. A third stays, and
+/// is no TIFF header.
+fn strip_exif_marks(block: &[u8]) -> &[u8] {
     let mut data = block;
     for _ in 0..2 {
         match data.strip_prefix(b"Exif\0\0") {
@@ -170,6 +170,13 @@ fn ifd0_orientation(block: &[u8]) -> Result<Option<Number>, ()> {
             None => break,
         }
     }
+    data
+}
+
+/// The orientation tag of IFD0, as Pillow's `Exif.load` reads it: `Ok(None)`
+/// when the block parses without one, `Err` where Pillow raises.
+fn ifd0_orientation(block: &[u8]) -> Result<Option<Number>, ()> {
+    let data = strip_exif_marks(block);
     if data.is_empty() {
         return Ok(None);
     }
@@ -185,14 +192,11 @@ fn ifd0_orientation(block: &[u8]) -> Result<Option<Number>, ()> {
 
 /// Whether `Image.Exif().load(block).get(0x0112, 1) == value`, as Pillow's
 /// AVIF plugin compares the EXIF orientation with the one from the file's
-/// boxes. `Err` where `load` raises: after every leading `Exif\0\0`, a
-/// block that is not a TIFF header of 8 bytes.
+/// boxes. `Err` where `load` raises: after at most two leading `Exif\0\0`,
+/// a block that is not a TIFF header of 8 bytes.
 #[cfg(feature = "native")]
 pub(crate) fn exif_orientation_equals(block: &[u8], value: u16) -> Result<bool, ()> {
-    let mut data = block;
-    while let Some(rest) = data.strip_prefix(b"Exif\0\0") {
-        data = rest;
-    }
+    let data = strip_exif_marks(block);
     if data.is_empty() {
         return Ok(value == 1);
     }

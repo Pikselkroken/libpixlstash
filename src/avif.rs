@@ -247,5 +247,11 @@ mod tests {
         // EXIF Pillow cannot load fails the file.
         assert!(orientation(b"not exif", b"", 1).is_err());
         assert!(orientation(b"II+\0\x08\0\0\0", b"", 1).is_err());
+        // Exif.load strips at most two Exif\0\0; a third is no TIFF header.
+        let marks = |n: usize, rest: &[u8]| [b"Exif\0\0".repeat(n), rest.to_vec()].concat();
+        assert_eq!(orientation(&marks(2, exif_6), b"", 6).unwrap(), 6);
+        assert_eq!(orientation(&marks(2, b""), xmp_3, 1).unwrap(), 3);
+        assert!(orientation(&marks(3, exif_6), b"", 6).is_err());
+        assert!(orientation(&marks(3, b""), b"", 1).is_err());
     }
 }
