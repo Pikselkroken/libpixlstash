@@ -997,6 +997,22 @@ def _hostile_files() -> dict[str, tuple[bytes, str]]:
         b"BM" + struct.pack("<IHHI", 54, 0, 0, 54) + bmp_header,
         ".bmp",
     )
+    # An RLE8 picture of 1,048,576 x 170 that ends at once, or after a
+    # delta that skips 100 rows. Two palette entries.
+    bmp_header = struct.pack("<IiiHHIIiiII", 40, 1 << 20, 170, 1, 8, 1, 0, 0, 0, 2, 0)
+    for name, stream in (
+        ("an-rle-bmp-that-ends-at-once", b"\0\1"),
+        ("an-rle-bmp-that-skips-100-rows", b"\0\2\0\x64\0\1"),
+    ):
+        size = 14 + len(bmp_header) + 8 + len(stream)
+        files[name] = (
+            b"BM"
+            + struct.pack("<IHHI", size, 0, 0, size - len(stream))
+            + bmp_header
+            + bytes(8)
+            + stream,
+            ".bmp",
+        )
     # Four million one-byte strip offsets, all to the same two rows.
     tags = _rgb_tags(1, 3, 1) | {278: (4, [2]), 273: (6, bytes([8]) * (4 << 20))}
     tags[279] = (4, [6])
@@ -1060,6 +1076,8 @@ _HOSTILE = (
     "a-last-strip-past-the-end-of-the-file",
     "a-raw-tiff-with-no-strip",
     "an-8-byte-tile-width",
+    "an-rle-bmp-that-ends-at-once",
+    "an-rle-bmp-that-skips-100-rows",
     "deflate-tile-of-2-gib",
     "four-million-one-byte-offsets",
     "lzw-tile-of-2-gib",
