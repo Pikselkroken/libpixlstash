@@ -34,10 +34,27 @@ must carry those files.
 | libyuv | the commit libavif 1.4.2 pins | BSD-3-Clause | AVIF colour conversion |
 
 A built wheel holds libheif and libde265, so the wheel as a whole carries
-their LGPL-3.0-or-later as well as this crate's Apache-2.0. The source of the
-module is public, with `build.py` to rebuild it, so a user can relink it
-against a changed libheif or libde265, as the LGPL asks. A Rust program that
-leaves the `native` feature off links neither.
+their LGPL-3.0-or-later as well as this crate's Apache-2.0. A Rust program
+that leaves the `native` feature off links neither.
+
+### Where to get the source
+
+The LGPL lets you change libheif or libde265 and relink the module against
+your version. Everything needed for that is public:
+
+- The module's source for wheel version X.Y.Z, with `native/build.py` that
+  builds the C libraries and links them in:
+  <https://github.com/pikselkroken/libpixlstash/tree/vX.Y.Z>. `README.md`
+  there says how to build a wheel.
+- libde265 1.1.3: <https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz>,
+  SHA-256 `554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905`.
+- libheif 1.23.7: <https://github.com/strukturag/libheif/releases/download/v1.23.7/libheif-1.23.7.tar.gz>,
+  SHA-256 `f7483e818503ea6224c8863e4a56ac02c7089021a98472c811c12aa19faf2475`.
+
+`build.py` downloads exactly these files and refuses any other bytes. To
+relink against a changed library, put your tarball's URL and SHA-256 in
+`TARBALLS` in `build.py`, run it, and build the wheel again. If these links stop working,
+ask for the source at <https://github.com/pikselkroken/libpixlstash/issues>.
 
 ## Rust crates in the wheel
 
@@ -46,7 +63,7 @@ pins. Crates used only at build time (the proc-macro crates) are not in it.
 
 | Crates | Licence used |
 |---|---|
-| adler2, bitflags, cfg-if, crc32fast, fdeflate, flate2, image-webp (Pikselkroken fork), libc, matrixmultiply, miniz_oxide, ndarray, num-complex, num-integer, num-traits, once_cell, ort, ort-sys, png, pyo3, pyo3-ffi, quick-error, rawpointer, rustc-hash, smallvec, zune-core, zune-jpeg | Apache-2.0, one of the licences each offers; its text is `LICENSE` |
+| adler2, bitflags, cfg-if, crc32fast, fdeflate, flate2, image-webp (Pikselkroken fork), libc, matrixmultiply, miniz_oxide, ndarray, num-complex, num-integer, num-traits, once_cell, ort, ort-sys, png, pyo3, pyo3-ffi, quick-error, rawpointer, rustc-hash, smallvec, windows-link (Windows only), zune-core, zune-jpeg | Apache-2.0, one of the licences each offers; its text is `LICENSE` |
 | libloading | ISC, below |
 | numpy (the Rust crate) | BSD-2-Clause, below |
 | simd-adler32 | MIT, below |

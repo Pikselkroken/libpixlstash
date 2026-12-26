@@ -347,6 +347,7 @@ cargo test                                    # the Rust tests, no Python needed
 python native/build.py                        # the C libraries, once
 pip install -r tests/requirements.txt maturin
 maturin develop --release                     # into the active virtual environment
+maturin build --release --locked              # or a wheel, into target/wheels
 python -m pytest tests                        # the parity and chain tests
 python benches/bench_preprocess.py
 ```
