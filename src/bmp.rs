@@ -283,13 +283,19 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
         return Err(corrupt("RLE compression needs a palette"));
     }
 
+    // The RLE stream is checked before anything the size of the picture is
+    // allocated, as the raw rows are above.
+    if let Some(rle4) = rle {
+        rle_decode(data, offset, width, height, rle4, None)?;
+    }
     let _large = large_decode(width * height * 4);
     let mut rgb = with_capacity(width * height * 3)?;
     rgb.resize(width * height * 3, 0);
     let colour = Colour::new(layout, palette, padding);
     match (rle, raw) {
         (Some(rle4), _) => {
-            let indices = rle_decode(data, offset, width, height, rle4)?;
+            let mut indices = with_capacity(width * height)?;
+            rle_decode(data, offset, width, height, rle4, Some(&mut indices))?;
             for (i, row) in indices.chunks_exact(width).enumerate() {
                 let y = if top_down { i } else { height - 1 - i };
                 let out = &mut rgb[y * width * 3..(y + 1) * width * 3];
@@ -402,18 +408,23 @@ impl Colour {
 }
 
 /// Pillow's `BmpRleDecoder`: palette indices, first row first as stored.
+///
+/// With no `out` it only checks that the stream fills the picture. A few
+/// bytes can declare a huge picture, and a delta or end of line can skip
+/// far into it, so the indices are allocated only for a stream that passes.
 fn rle_decode(
     data: &[u8],
     offset: usize,
     width: usize,
     height: usize,
     rle4: bool,
-) -> Result<Vec<u8>, DecodeError> {
+    mut out: Option<&mut Vec<u8>>,
+) -> Result<(), DecodeError> {
     let total = width * height;
-    let mut out = with_capacity(total)?;
+    let mut len = 0usize;
     let mut x = 0usize;
     let mut at = offset;
-    while out.len() < total {
+    while len < total {
         let (Some(&count), Some(&byte)) = (data.get(at), data.get(at + 1)) else {
             break;
         };
@@ -424,21 +435,23 @@ fn rle_decode(
             } else {
                 usize::from(count)
             };
-            if rle4 {
-                let pair = [byte >> 4, byte & 0x0F];
-                out.extend((0..n).map(|i| pair[i % 2]));
-            } else {
-                out.extend(std::iter::repeat_n(byte, n));
+            if let Some(out) = out.as_deref_mut() {
+                if rle4 {
+                    let pair = [byte >> 4, byte & 0x0F];
+                    out.extend((0..n).map(|i| pair[i % 2]));
+                } else {
+                    out.extend(std::iter::repeat_n(byte, n));
+                }
             }
+            len += n;
             x += n;
             continue;
         }
-        match byte {
+        let zeros = match byte {
             // End of line: pad to the start of the next row.
             0 => {
-                let pad = (width - out.len() % width) % width;
-                out.extend(std::iter::repeat_n(0, pad));
                 x = 0;
+                (width - len % width) % width
             }
             // End of bitmap.
             1 => break,
@@ -448,29 +461,35 @@ fn rle_decode(
                     break;
                 };
                 at += 2;
-                let skip =
-                    (usize::from(step[0]) + usize::from(step[1]) * width).min(total - out.len());
-                out.extend(std::iter::repeat_n(0, skip));
-                x = out.len() % width;
+                let skip = (usize::from(step[0]) + usize::from(step[1]) * width).min(total - len);
+                x = (len + skip) % width;
+                skip
             }
             // Absolute run of `byte` indices.
             run => {
-                let count = usize::from(run).min(total - out.len());
+                let count = usize::from(run).min(total - len);
                 let byte_count = if rle4 { count.div_ceil(2) } else { count };
                 let start = at.min(data.len());
                 let read = &data[start..(start + byte_count).min(data.len())];
                 at = start + read.len();
-                if rle4 {
-                    for (i, &v) in read.iter().enumerate() {
-                        out.push(v >> 4);
-                        if i * 2 + 1 < count {
-                            out.push(v & 0x0F);
+                if let Some(out) = out.as_deref_mut() {
+                    if rle4 {
+                        for (i, &v) in read.iter().enumerate() {
+                            out.push(v >> 4);
+                            if i * 2 + 1 < count {
+                                out.push(v & 0x0F);
+                            }
                         }
+                    } else {
+                        out.extend_from_slice(read);
                     }
-                } else {
-                    out.extend_from_slice(read);
                 }
-                if read.len() < byte_count || out.len() == total {
+                len += if rle4 {
+                    count.min(read.len() * 2)
+                } else {
+                    read.len()
+                };
+                if read.len() < byte_count || len == total {
                     break;
                 }
                 x += usize::from(run);
@@ -478,14 +497,21 @@ fn rle_decode(
                 if !at.is_multiple_of(2) {
                     at += 1;
                 }
+                continue;
             }
+        };
+        if let Some(out) = out.as_deref_mut() {
+            out.extend(std::iter::repeat_n(0, zeros));
         }
+        len += zeros;
     }
-    if out.len() < total {
+    if len < total {
         return Err(corrupt("not enough image data"));
     }
-    out.truncate(total);
-    Ok(out)
+    if let Some(out) = out {
+        out.truncate(total);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
