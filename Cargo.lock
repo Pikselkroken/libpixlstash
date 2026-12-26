@@ -97,7 +97,7 @@ name = "libpixlstash"
 version = "0.1.0"
 dependencies = [
  "image-webp",
- "miniz_oxide 0.8.9",
+ "miniz_oxide 0.9.1",
  "numpy",
  "ort",
  "png",
