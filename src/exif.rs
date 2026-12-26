@@ -139,11 +139,15 @@ fn raw_profile_to_bytes(text: &[u8]) -> Option<Vec<u8>> {
     for line in text.split(|&b| b == b'\n').skip(3) {
         hex.extend_from_slice(line);
     }
-    // fromhex skips whitespace between bytes, not inside one.
+    // fromhex skips whitespace between bytes, not inside one. Its whitespace
+    // is Py_ISSPACE: space and \t to \r, so a vertical tab too.
     let mut out = Vec::with_capacity(hex.len() / 2);
     let mut digits = hex.iter().copied().peekable();
     loop {
-        while digits.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+        while digits
+            .peek()
+            .is_some_and(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+        {
             digits.next();
         }
         let Some(high) = digits.next() else {
