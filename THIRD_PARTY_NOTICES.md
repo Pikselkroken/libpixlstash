@@ -63,7 +63,7 @@ pins. Crates used only at build time (the proc-macro crates) are not in it.
 
 | Crates | Licence used |
 |---|---|
-| adler2, bitflags, cfg-if, crc32fast, fdeflate, flate2, image-webp (Pikselkroken fork), libc, matrixmultiply, miniz_oxide, ndarray, num-complex, num-integer, num-traits, once_cell, ort, ort-sys, png, pyo3, pyo3-ffi, quick-error, rawpointer, rustc-hash, smallvec, windows-link (Windows only), zune-core, zune-jpeg | Apache-2.0, one of the licences each offers; its text is `LICENSE` |
+| adler2, bitflags, cfg-if, crc32fast, fdeflate, flate2, image-webp, libc, matrixmultiply, miniz_oxide, ndarray, num-complex, num-integer, num-traits, once_cell, ort, ort-sys, png, pyo3, pyo3-ffi, quick-error, rawpointer, rustc-hash, smallvec, windows-link (Windows only), zune-core, zune-jpeg | Apache-2.0, one of the licences each offers; its text is `LICENSE` |
 | libloading | ISC, below |
 | numpy (the Rust crate) | BSD-2-Clause, below |
 | simd-adler32 | MIT, below |

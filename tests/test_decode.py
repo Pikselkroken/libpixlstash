@@ -812,6 +812,12 @@ def test_a_small_webp_decodes_with_little_memory_left(tmp_path, lossless):
 
 
 @linux_only
+# image-webp 0.2.5 builds every group and does not count the tables, so both
+# files abort the process under this budget. strict: once a release has
+# image-rs/image-webp PR #211, these pass and the xfail must go.
+@pytest.mark.xfail(
+    strict=True, reason="image-webp 0.2.5 lacks upstream PR #211 (README)"
+)
 @pytest.mark.parametrize(
     "width, height, groups, outcome",
     [

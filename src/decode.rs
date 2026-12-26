@@ -675,7 +675,8 @@ fn row_count(width: usize, height: usize, interlaced: bool) -> usize {
 /// can ask for over 3 GB. libwebp's encoder writes at most 2,600 groups
 /// (`MAX_HUFF_IMAGE_SIZE`), 130 MiB at most. A file that needs more is
 /// valid but refused as [`DecodeError::Unsupported`], for the backend to
-/// open with Pillow.
+/// open with Pillow. `image-webp` 0.2.5 does not count the tables against
+/// this limit yet (see the README's known gap).
 pub const WEBP_TABLE_BYTES: usize = 160 << 20;
 
 fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
