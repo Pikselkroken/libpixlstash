@@ -182,8 +182,8 @@ to 50 KiB, so a file of a few MB could make the decoder take gigabytes.
 
 **Known gap.** The crate uses `image-webp` 0.2.5 from crates.io, which
 builds every group a picture names, and its memory limit does not count
-them. A 3.8 MB file of one pixel that names 65,536 groups makes the process
-take about 600 MB, and a crafted file can ask for more, until an allocation
+them. A 3.7 MB file of one pixel that names 65,536 groups makes the process
+take about 580 MB, and a crafted file can ask for more, until an allocation
 fails and the process ends. Upstream pull request #211 (image-rs/image-webp)
 fixes this: it builds only the groups a picture uses, as libwebp does, and
 counts the tables against the limit. With it, the limit below holds, and the

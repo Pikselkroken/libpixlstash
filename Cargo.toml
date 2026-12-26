@@ -45,7 +45,7 @@ numpy = { version = "0.30.0", optional = true }
 zune-jpeg = "0.5.17"
 png = "0.18.1"
 # 0.2.5 builds every Huffman group a lossless WebP names, uncounted by its
-# memory limit: a 4 MB file can take about 600 MB, and a crafted one more.
+# memory limit: a 3.7 MB file takes about 580 MB, and a crafted one more.
 # Upstream image-rs/image-webp PR #211 fixes that; move to the first release
 # that has it (tests/test_decode.py's strict xfails say when).
 image-webp = "0.2.5"

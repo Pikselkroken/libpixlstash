@@ -830,7 +830,7 @@ def test_huffman_tables_stay_within_the_webp_memory_limit(
     tmp_path, width, height, groups, outcome
 ):
     """Each file is a few MB and names the last of 65,536 Huffman groups.
-    Built in full, the tables take about 670 MB. The one-pixel picture uses
+    Built in full, the tables take about 580 MB. The one-pixel picture uses
     one group, and libwebp builds only that one. The 1024x1024 picture uses
     them all. Pillow opens it, with about 370 MB, but no libwebp encoder
     writes it, so it is refused for the backend to send to Pillow. Under
