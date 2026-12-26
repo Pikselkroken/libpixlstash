@@ -1,0 +1,12 @@
+# What the tests compare against, pinned: the crate ports Pillow 13.0.0 and
+# OpenCV 5.1.0 exactly, and decodes HEIC as pillow-heif 1.9.0 does. Move a pin
+# only together with the port it checks.
+pillow==13.0.0
+pillow-heif==1.9.0
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+onnxruntime==1.32.0
+onnx==1.24.0
+huggingface_hub==2.8.0
+pytest==9.2.0
+pyyaml==6.0.3
