@@ -545,7 +545,7 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     let mut samples = tags.scalar(SAMPLES_PER_PIXEL)?.unwrap_or(1);
     if planar == 2 && !extra.is_empty() && extra.iter().max() == Some(&0) {
         bits.truncate(bits.len().saturating_sub(extra.len()));
-        samples -= extra.len() as i64;
+        samples = samples.saturating_sub(extra.len() as i64);
         extra.clear();
     }
     if samples > MAX_SAMPLES {
@@ -1765,6 +1765,33 @@ mod tests {
         assert!(within_budget((256 << 20) + 1, 1).is_err());
         assert!(within_budget(4 << 30, 1 << 30).is_ok());
         assert!(within_budget((4 << 30) + 1, 1 << 30).is_err());
+    }
+
+    #[test]
+    fn the_least_samples_per_pixel_with_an_extra_sample_is_an_error() {
+        // Planar, one extra sample of 0, and samples per pixel stored as a
+        // signed eight-byte value of i64::MIN.
+        let mut file = b"II*\x00\x08\x00\x00\x00\x05\x00".to_vec();
+        for (tag, kind, value) in [
+            (256u16, 3u16, 1u32),
+            (257, 3, 1),
+            (277, 17, 74),
+            (284, 3, 2),
+            (338, 3, 0),
+        ] {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(1u32.to_le_bytes());
+            file.extend(value.to_le_bytes());
+        }
+        file.extend([0; 4]);
+        assert_eq!(file.len(), 74);
+        file.extend(i64::MIN.to_le_bytes());
+        // Pillow refuses any negative count this way.
+        assert!(matches!(
+            super::decode(&file),
+            Err(DecodeError::Corrupt(m)) if m == "unknown data organization"
+        ));
     }
 
     #[test]
