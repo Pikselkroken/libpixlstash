@@ -19,8 +19,14 @@ concurrency:
 
 jobs:
   rust:
-    name: cargo fmt, clippy and test
-    runs-on: ubuntu-24.04
+    name: cargo fmt, clippy and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-24.04-arm: code behind cfg(target_arch) differs on aarch64,
+        # so clippy has to see that build too.
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read

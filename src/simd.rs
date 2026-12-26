@@ -16,8 +16,10 @@
 ///
 /// The field is private, so [`Isa::detect`] is the only way to get an `Isa`
 /// that says AVX2 is there. That is what makes the `unsafe` calls below sound.
+/// Elsewhere there is nothing to choose, so the struct is empty.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Isa {
+    #[cfg(target_arch = "x86_64")]
     avx2: bool,
 }
 
@@ -25,15 +27,9 @@ impl Isa {
     /// Ask the CPU. The standard library caches the answer, so this is cheap,
     /// but callers still take it once per pass, outside their loops.
     pub(crate) fn detect() -> Isa {
-        #[cfg(target_arch = "x86_64")]
-        {
-            Isa {
-                avx2: std::is_x86_feature_detected!("avx2"),
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Isa { avx2: false }
+        Isa {
+            #[cfg(target_arch = "x86_64")]
+            avx2: std::is_x86_feature_detected!("avx2"),
         }
     }
 
@@ -41,7 +37,10 @@ impl Isa {
     /// both builds give the same answer.
     #[cfg(test)]
     pub(crate) fn portable() -> Isa {
-        Isa { avx2: false }
+        Isa {
+            #[cfg(target_arch = "x86_64")]
+            avx2: false,
+        }
     }
 
     /// `pixels . weights`, `LANES` lanes at a time: lane `j` sums the products
