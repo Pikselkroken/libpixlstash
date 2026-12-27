@@ -1,0 +1,77 @@
+# The fuzz targets (src/lib.rs says how to run them). A workspace of its own,
+# so its dependencies stay out of the library's Cargo.lock. The lock file here is
+# separate. When the library moves a decoder crate, move it here too:
+# cargo update --manifest-path fuzz/Cargo.toml -p <crate> --precise <version>
+
+[package]
+name = "libpixlstash-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+libpixlstash = { path = "..", features = ["native"] }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "jpeg"
+path = "fuzz_targets/jpeg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "png"
+path = "fuzz_targets/png.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webp"
+path = "fuzz_targets/webp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gif"
+path = "fuzz_targets/gif.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bmp"
+path = "fuzz_targets/bmp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tiff"
+path = "fuzz_targets/tiff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "heif"
+path = "fuzz_targets/heif.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "avif"
+path = "fuzz_targets/avif.rs"
+test = false
+doc = false
+bench = false

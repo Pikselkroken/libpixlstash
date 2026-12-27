@@ -437,4 +437,5 @@ installs.
 
 The tests and benches (`tests/`, `benches/`) are GPL-3.0 (`tests/LICENSE`, `benches/LICENSE`):
 they hold code copied from PixlStash, which is GPL-3.0. They are not part of
-the library or the wheel.
+the library or the wheel. The fuzz targets (`fuzz/`) are Apache-2.0, like the
+library.

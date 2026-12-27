@@ -1,0 +1,105 @@
+# Runs each fuzz target (fuzz/) for ten minutes, twice a week: damaged pictures
+# are given to the decoders, and the C libraries are built with the address
+# sanitizer. A job fails when its target panics, aborts, hangs, takes too much
+# memory or touches memory it should not.
+#
+# The log is public, so it names only the target and the kind of failure. The
+# input is not logged and not uploaded. To find one, run the target on your own
+# machine (fuzz/src/lib.rs says how), and report it privately.
+
+name: Fuzz
+
+on:
+  schedule:
+    - cron: '17 3 * * 1,4'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        target: [jpeg, png, webp, gif, bmp, tiff, heif, avif]
+    env:
+      NIGHTLY: nightly-2026-12-01
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the build tools
+        run: |
+          set -euo pipefail
+          python -m pip install --require-hashes -r native/build-requirements.txt
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends nasm clang-18 libclang-rt-18-dev
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo "+$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+
+      # fuzzer-no-link: the coverage counters that lead the fuzzer into the C
+      # code. Only these libraries have them; the release builds its own.
+      - name: Build the C libraries with the address sanitizer
+        env:
+          CC: clang-18
+          CXX: clang++-18
+          CFLAGS: -fsanitize=address,fuzzer-no-link -g -fno-omit-frame-pointer
+          CXXFLAGS: -fsanitize=address,fuzzer-no-link -g -fno-omit-frame-pointer
+        run: python native/build.py --prefix target/native-fuzz --work target/native-fuzz-work
+
+      # The inputs earlier runs kept because they reached new code. They all
+      # passed: libFuzzer writes a failing input to fuzz/artifacts instead.
+      - name: Restore the corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Build the target
+        run: |
+          set -euo pipefail
+          export LIBPIXLSTASH_NATIVE="$PWD/target/native-fuzz"
+          cargo "+$NIGHTLY" fuzz build "$TARGET"
+
+      # libFuzzer and cargo-fuzz print a failing input, so all they print goes
+      # to a file on the runner, and only fixed words are read out of it.
+      - name: Fuzz
+        run: |
+          set -euo pipefail
+          export LIBPIXLSTASH_NATIVE="$PWD/target/native-fuzz"
+          log="$RUNNER_TEMP/fuzz.log"
+          mkdir -p "fuzz/corpus/$TARGET"
+          restored=$(find "fuzz/corpus/$TARGET" -type f | wc -l)
+          if cargo "+$NIGHTLY" fuzz run "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- \
+            -max_total_time=600 -max_len=262144 -timeout=300 \
+            -rss_limit_mb=6144 -malloc_limit_mb=3072 > "$log" 2>&1
+          then
+            echo "$TARGET: no failure in $(grep -aoE '^Done [0-9]+ runs' "$log" | grep -oE '[0-9]+') files; the restored corpus had $restored"
+          else
+            kind=$(grep -aoEm1 '^SUMMARY: (AddressSanitizer|libFuzzer): ([A-Za-z-]+( signal)?|[0-9]+ byte\(s\) leaked)' "$log" || true)
+            kind=${kind#SUMMARY: }
+            echo "::error::$TARGET: ${kind:-the target stopped without a report}"
+            exit 1
+          fi
+
+      - name: Save the corpus
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
