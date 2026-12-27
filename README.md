@@ -243,7 +243,13 @@ work moves here, off the GIL.
   the inputs, the hashes, and for each picture that failed its exception:
   `OSError` with its `errno` for a file that cannot be read, `MemoryError`,
   `ValueError` for one that does not decode, `Cancelled` for one a
-  cancelled batch did not start. The others are still made.
+  cancelled batch did not start. The others are still made. With
+  `viewer_colours=True` a picture has the colours a viewer shows:
+  transparency over white, and 16-bit grey by its high byte. Every CMYK
+  picture then fails with a `ValueError`, because the crate applies no ICC
+  profile. In both modes, a `ValueError` does not always mean a damaged
+  file. Pillow opens some files that fail here, for example a fax or planar
+  TIFF and a 12-bit grey TIFF. The top of `src/tiff.rs` names the TIFFs.
 - `clip_prepare_frames(frames)`, the same for frames already decoded, such
   as a video's, and `dhash(image)` for one picture.
 - `Cancel()` is the flag a batch checks between pictures.

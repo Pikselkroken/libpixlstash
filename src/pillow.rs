@@ -1,8 +1,9 @@
 //! Pillow's resampling, as `Image.resize` does it for 8-bit images.
 //!
 //! A port of `src/libImaging/Resample.c` from Pillow 13.0.0, with the
-//! nearest-neighbour scaling of `Geometry.c`, and the alpha premultiplication
-//! and RGB to grey conversion of `Convert.c`. Pillow carries this notice:
+//! nearest-neighbour scaling of `Geometry.c`, the alpha premultiplication and
+//! RGB to grey conversion of `Convert.c`, and `AlphaComposite.c` for a white
+//! background. Pillow carries this notice:
 //!
 //! > The Python Imaging Library (PIL) is Copyright © 1997-2011 by Secret Labs
 //! > AB, Copyright © 1995-2011 by Fredrik Lundh and contributors. Pillow is
@@ -473,6 +474,18 @@ pub(crate) fn resize_nearest_crop<'a>(
 fn muldiv255(a: u32, b: u32) -> u8 {
     let tmp = a * b + 128;
     (((tmp >> 8) + tmp) >> 8) as u8
+}
+
+/// One sample over opaque white, as Pillow's `alpha_composite` puts a pixel
+/// of alpha `a` there: `ImagingAlphaComposite`, with 255 for the lower
+/// picture's sample and alpha.
+#[inline]
+pub(crate) fn over_white(c: u8, a: u8) -> u8 {
+    const PRECISION_BITS: u32 = 7;
+    let coef1 = u32::from(a) << PRECISION_BITS;
+    let coef2 = (255 << PRECISION_BITS) - coef1;
+    let tmp = u32::from(c) * coef1 + 255 * coef2 + (0x80 << PRECISION_BITS);
+    ((((tmp >> 8) + tmp) >> 8) >> PRECISION_BITS) as u8
 }
 
 /// One row of RGB pixels appended to `out` as grey, as Pillow's

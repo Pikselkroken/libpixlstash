@@ -22,7 +22,9 @@
 //! extension.
 
 use crate::Image;
-use crate::decode::{DecodeError, corrupt, index_at, large_decode, truncated, with_capacity};
+use crate::decode::{
+    Colours, DecodeError, corrupt, index_at, large_decode, truncated, with_capacity,
+};
 use crate::image::check_size;
 
 /// Whether `data` starts like a BMP.
@@ -47,8 +49,15 @@ enum Layout {
     Bilevel,
     /// Pillow's mode `L`: one byte a pixel.
     Grey,
-    /// Three bytes from a pixel of `bytes`, at these places.
-    Bytes { bytes: u8, r: u8, g: u8, b: u8 },
+    /// Three bytes from a pixel of `bytes`, at these places, and the place
+    /// of its alpha if it has one.
+    Bytes {
+        bytes: u8,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: Option<u8>,
+    },
     /// 16 bits: 5-5-5 or 5-6-5.
     Packed16 { green_bits: u8 },
 }
@@ -67,16 +76,16 @@ impl Layout {
 }
 
 /// The 32-bit bit-field layouts Pillow reads, as (R, G, B, A) masks, and the
-/// byte each colour is in.
-const MASKS_32: [([u32; 4], [u8; 3]); 8] = [
-    ([0xFF0000, 0xFF00, 0xFF, 0], [2, 1, 0]),
-    ([0xFF000000, 0xFF0000, 0xFF00, 0], [3, 2, 1]),
-    ([0xFF000000, 0xFF00, 0xFF, 0], [3, 1, 0]),
-    ([0xFF000000, 0xFF0000, 0xFF00, 0xFF], [3, 2, 1]),
-    ([0xFF, 0xFF00, 0xFF0000, 0xFF000000], [0, 1, 2]),
-    ([0xFF0000, 0xFF00, 0xFF, 0xFF000000], [2, 1, 0]),
-    ([0xFF000000, 0xFF00, 0xFF, 0xFF0000], [3, 1, 0]),
-    ([0, 0, 0, 0], [2, 1, 0]),
+/// byte each colour is in, and the alpha.
+const MASKS_32: [([u32; 4], [u8; 3], Option<u8>); 8] = [
+    ([0xFF0000, 0xFF00, 0xFF, 0], [2, 1, 0], None),
+    ([0xFF000000, 0xFF0000, 0xFF00, 0], [3, 2, 1], None),
+    ([0xFF000000, 0xFF00, 0xFF, 0], [3, 1, 0], None),
+    ([0xFF000000, 0xFF0000, 0xFF00, 0xFF], [3, 2, 1], Some(0)),
+    ([0xFF, 0xFF00, 0xFF0000, 0xFF000000], [0, 1, 2], Some(3)),
+    ([0xFF0000, 0xFF00, 0xFF, 0xFF000000], [2, 1, 0], Some(3)),
+    ([0xFF000000, 0xFF00, 0xFF, 0xFF0000], [3, 1, 0], Some(2)),
+    ([0, 0, 0, 0], [2, 1, 0], Some(3)),
 ];
 
 const RAW: u32 = 0;
@@ -92,6 +101,11 @@ const BITFIELDS: u32 = 3;
 /// over the pixel limit, [`DecodeError::Corrupt`] for a damaged, truncated
 /// or unsupported file, and [`DecodeError::OutOfMemory`].
 pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+    decode_as(data, Colours::Plain)
+}
+
+/// [`decode`], in the colours asked for.
+pub(crate) fn decode_as(data: &[u8], colours: Colours) -> Result<Image, DecodeError> {
     if !sniff(data) {
         return Err(DecodeError::Format);
     }
@@ -174,12 +188,14 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
             r: 2,
             g: 1,
             b: 0,
+            a: None,
         },
         32 => Layout::Bytes {
             bytes: 4,
             r: 2,
             g: 1,
             b: 0,
+            a: None,
         },
         _ => return Err(corrupt(format!("unsupported BMP pixel depth ({bits})"))),
     };
@@ -190,15 +206,16 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
             let rgb = [masks[0], masks[1], masks[2]];
             layout = match bits {
                 32 => {
-                    let (_, [r, g, b]) = MASKS_32
+                    let (_, [r, g, b], a) = MASKS_32
                         .iter()
-                        .find(|(m, _)| *m == masks)
+                        .find(|(m, ..)| *m == masks)
                         .ok_or_else(|| corrupt("unsupported BMP bitfields layout"))?;
                     Layout::Bytes {
                         bytes: 4,
                         r: *r,
                         g: *g,
                         b: *b,
+                        a: *a,
                     }
                 }
                 24 if rgb == [0xFF0000, 0xFF00, 0xFF] => layout,
@@ -291,7 +308,7 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     let _large = large_decode(width * height * 4);
     let mut rgb = with_capacity(width * height * 3)?;
     rgb.resize(width * height * 3, 0);
-    let colour = Colour::new(layout, palette, padding);
+    let colour = Colour::new(layout, palette, padding, colours);
     match (rle, raw) {
         (Some(rle4), _) => {
             let mut indices = with_capacity(width * height)?;
@@ -321,15 +338,20 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
 struct Colour {
     layout: Layout,
     lookup: [[u8; 3]; 256],
+    colours: Colours,
 }
 
 impl Colour {
-    fn new(layout: Layout, palette: &[u8], padding: usize) -> Self {
+    fn new(layout: Layout, palette: &[u8], padding: usize, colours: Colours) -> Self {
         let mut lookup = [[0u8; 3]; 256];
         for (entry, p) in lookup.iter_mut().zip(palette.chunks_exact(padding)) {
             *entry = [p[2], p[1], p[0]];
         }
-        Colour { layout, lookup }
+        Colour {
+            layout,
+            lookup,
+            colours,
+        }
     }
 
     /// The colour of a whole-byte index, as the RLE decoder writes them.
@@ -374,7 +396,7 @@ impl Colour {
                     px.fill(v);
                 }
             }
-            Layout::Bytes { bytes, r, g, b } => {
+            Layout::Bytes { bytes, r, g, b, a } => {
                 let (r, g, b) = (usize::from(r), usize::from(g), usize::from(b));
                 for (px, s) in out
                     .as_chunks_mut::<3>()
@@ -383,6 +405,9 @@ impl Colour {
                     .zip(src.chunks_exact(usize::from(bytes)))
                 {
                     px.copy_from_slice(&[s[r], s[g], s[b]]);
+                    if let (Colours::Viewer, Some(a)) = (self.colours, a) {
+                        *px = self.colours.rgba([px[0], px[1], px[2], s[usize::from(a)]]);
+                    }
                 }
             }
             Layout::Packed16 { green_bits } => {

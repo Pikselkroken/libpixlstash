@@ -20,7 +20,7 @@
 //! OpenCV. [`is_animated`] tells the two apart without decoding pixels.
 
 use crate::Image;
-use crate::decode::{DecodeError, corrupt, large_decode, truncated, with_capacity};
+use crate::decode::{Colours, DecodeError, corrupt, large_decode, truncated, with_capacity};
 use crate::image::check_size;
 
 /// The largest LZW table, as `GIFTABLE` in Pillow.
@@ -233,6 +233,11 @@ fn first_frame(data: &[u8]) -> Result<FirstFrame<'_>, DecodeError> {
 /// over the pixel limit, [`DecodeError::Corrupt`] for a damaged or truncated
 /// file, and [`DecodeError::OutOfMemory`].
 pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+    decode_as(data, Colours::Plain)
+}
+
+/// [`decode`], in the colours asked for.
+pub(crate) fn decode_as(data: &[u8], colours: Colours) -> Result<Image, DecodeError> {
     let frame = first_frame(data)?;
     let (width, height) = (frame.width, frame.height);
     if frame.frame_width == 0 || frame.frame_height == 0 {
@@ -247,16 +252,14 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     lzw(&frame, &data[frame.data_at..], &mut indices)?;
 
     let mut rgb = with_capacity(width * height * 3)?;
-    match frame.palette {
-        Some(palette) => {
-            let mut lookup = [[0u8; 3]; 256];
-            for (entry, p) in lookup.iter_mut().zip(palette.as_chunks::<3>().0) {
-                *entry = [p[0], p[1], p[2]];
-            }
-            rgb.extend(indices.iter().flat_map(|&i| lookup[usize::from(i)]));
-        }
-        None => rgb.extend(indices.iter().flat_map(|&i| [i, i, i])),
+    let mut lookup: [[u8; 3]; 256] = std::array::from_fn(|i| match frame.palette {
+        Some(palette) => palette.as_chunks().0.get(i).copied().unwrap_or_default(),
+        None => [i as u8; 3],
+    });
+    if let (Colours::Viewer, Some(clear)) = (colours, frame.transparency) {
+        lookup[usize::from(clear)] = [255; 3];
     }
+    rgb.extend(indices.iter().flat_map(|&i| lookup[usize::from(i)]));
     Ok(Image::new(width, height, 3, rgb)?)
 }
 

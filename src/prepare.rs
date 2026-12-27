@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::batch::{Panicked, guarded, parallel_map};
-use crate::decode::{self, DecodeError};
+use crate::decode::{self, Colours, DecodeError};
 use crate::image::{Image, ImageError, ImageView};
 use crate::pillow::{self, Filter};
 use crate::preprocess;
@@ -144,17 +144,23 @@ pub fn clip_prepare<'a>(picture: impl Into<ImageView<'a>>) -> Result<ClipPrepare
 ///
 /// See [`PrepareError`].
 pub fn clip_prepare_file(path: &Path) -> Result<ClipPrepared, PrepareError> {
+    prepare_file(path, Colours::Plain)
+}
+
+fn prepare_file(path: &Path, colours: Colours) -> Result<ClipPrepared, PrepareError> {
     let bytes = decode::read_file(path)?;
-    let decoded = decode::decode(&bytes)?;
+    let decoded = decode::decode_as(&bytes, colours)?;
     drop(bytes);
     clip_prepare(&decoded.upright()?)
 }
 
-/// [`clip_prepare_file`] for each of `paths`, `workers` pictures at a time,
-/// in the order given. Once `cancel` is set, pictures not yet started are
-/// [`PrepareError::Cancelled`]; those under way finish.
+/// [`clip_prepare_file`] for each of `paths`, in the `colours` asked for,
+/// `workers` pictures at a time, in the order given. Once `cancel` is set,
+/// pictures not yet started are [`PrepareError::Cancelled`]; those under way
+/// finish.
 pub fn clip_prepare_files(
     paths: &[PathBuf],
+    colours: Colours,
     workers: usize,
     cancel: &AtomicBool,
 ) -> Vec<Result<ClipPrepared, PrepareError>> {
@@ -162,7 +168,7 @@ pub fn clip_prepare_files(
         if cancel.load(Ordering::Relaxed) {
             return Err(PrepareError::Cancelled);
         }
-        guarded(|| clip_prepare_file(&paths[i]))
+        guarded(|| prepare_file(&paths[i], colours))
     })
 }
 
@@ -209,7 +215,7 @@ mod tests {
     fn a_cancelled_batch_starts_no_picture() {
         let cancel = AtomicBool::new(true);
         let paths = vec![PathBuf::from("/nonexistent/a.png"); 3];
-        let results = clip_prepare_files(&paths, 2, &cancel);
+        let results = clip_prepare_files(&paths, Colours::Plain, 2, &cancel);
         assert!(
             results
                 .iter()

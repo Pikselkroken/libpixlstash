@@ -26,7 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
-use crate::decode::{DecodeError, corrupt, extend_rgb, large_decode, with_capacity};
+use crate::decode::{Colours, DecodeError, corrupt, extend_rgb, large_decode, with_capacity};
 use crate::exif::{Metadata, first_xmp_orientation as first_orientation};
 use crate::image::{Image, check_size};
 
@@ -133,7 +133,7 @@ const SUBERROR_SECURITY_LIMIT: c_int = 1000;
 
 /// What decoding a file pillow-heif's plugin accepts came to.
 pub(crate) enum Outcome {
-    /// The pixels as `convert("RGB")` gives them, and the orientation the
+    /// The pixels in the [`Colours`] asked for, and the orientation the
     /// backend turns them by.
     Decoded(Image, u16),
     /// pillow-heif could not open the file, so Pillow tries its next plugin;
@@ -147,7 +147,7 @@ pub(crate) enum Outcome {
 ///
 /// The error of a file pillow-heif opens but cannot decode: see
 /// [`error`] for how libheif's errors map to [`DecodeError`].
-pub(crate) fn decode(data: &[u8]) -> Result<Outcome, DecodeError> {
+pub(crate) fn decode(data: &[u8], colours: Colours) -> Result<Outcome, DecodeError> {
     let context = Context::new()?;
     // The open: what pillow-heif's `HeifFile` reads, with Pillow's size
     // check after it. A failure here is the plugin's `SyntaxError`.
@@ -158,7 +158,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Outcome, DecodeError> {
     let (width, height) = (opened.width, opened.height);
     check_size(width, height)?;
     // The load.
-    let image = opened.decode()?;
+    let image = opened.decode(colours)?;
     Ok(Outcome::Decoded(image, opened.orientation))
 }
 
@@ -310,7 +310,7 @@ struct Opened<'a> {
 
 impl Opened<'_> {
     /// pillow-heif's `decode_image`, then Pillow's `convert("RGB")`.
-    fn decode(&self) -> Result<Image, DecodeError> {
+    fn decode(&self, colours: Colours) -> Result<Image, DecodeError> {
         let (colorspace, chroma, channel, samples) = match self.mode {
             Mode::Grey | Mode::Grey16(_) => {
                 (COLORSPACE_MONOCHROME, CHROMA_MONOCHROME, CHANNEL_Y, 1)
@@ -401,33 +401,35 @@ impl Opened<'_> {
         let plane = unsafe { std::slice::from_raw_parts(plane, len) };
         let mut rgb = with_capacity(width * height * 3)?;
         for y in 0..height {
-            to_rgb(&plane[y * stride..y * stride + row], self.mode, &mut rgb);
+            to_rgb(
+                &plane[y * stride..y * stride + row],
+                self.mode,
+                colours,
+                &mut rgb,
+            );
         }
         Ok(Image::new(width, height, 3, rgb)?)
     }
 }
 
-/// One row of the decoded plane, appended to `rgb` as `convert("RGB")`
-/// gives it.
-fn to_rgb(row: &[u8], mode: Mode, rgb: &mut Vec<u8>) {
+/// One row of the decoded plane, appended to `rgb` in the colours asked for.
+fn to_rgb(row: &[u8], mode: Mode, colours: Colours, rgb: &mut Vec<u8>) {
     match mode {
         Mode::Rgb => extend_rgb(rgb, row, 3),
         Mode::Rgba {
             premultiplied: false,
-        } => extend_rgb(rgb, row, 4),
+        } => rgb.extend(row.as_chunks().0.iter().flat_map(|&p| colours.rgba(p))),
         // Pillow's rgba2rgb_ for RGBa.
         Mode::Rgba {
             premultiplied: true,
         } => {
-            for p in row.as_chunks::<4>().0 {
-                let alpha = u32::from(p[3]);
-                if alpha == 0 || alpha == 255 {
-                    rgb.extend_from_slice(&p[..3]);
-                } else {
-                    for &c in &p[..3] {
-                        rgb.push((255 * u32::from(c) / alpha).min(255) as u8);
-                    }
-                }
+            for &[r, g, b, a] in row.as_chunks().0 {
+                let alpha = u32::from(a);
+                let [r, g, b] = match alpha {
+                    0 | 255 => [r, g, b],
+                    _ => [r, g, b].map(|c| (255 * u32::from(c) / alpha).min(255) as u8),
+                };
+                rgb.extend(colours.rgba([r, g, b, a]));
             }
         }
         Mode::Grey => extend_rgb(rgb, row, 1),
@@ -437,8 +439,7 @@ fn to_rgb(row: &[u8], mode: Mode, rgb: &mut Vec<u8>) {
             let shift = 16 - bits.clamp(9, 16) as u32;
             for s in row.as_chunks::<2>().0 {
                 let v = u32::from(u16::from_ne_bytes([s[0], s[1]])) << shift;
-                let v = v.min(255) as u8;
-                rgb.extend_from_slice(&[v, v, v]);
+                rgb.extend([colours.grey16(v.min(65535) as u16); 3]);
             }
         }
     }

@@ -10,6 +10,8 @@ it reads.
 
 import errno
 import os
+import struct
+import zlib
 
 import libpixlstash
 import numpy as np
@@ -120,6 +122,178 @@ def test_every_picture_gives_the_tasks_input_and_hash(cases):
             want, want_hash = _task(image)
         assert hashes[i] == want_hash, path
         assert np.array_equal(inputs[i], want), path
+
+
+def _over_white(image: Image.Image) -> Image.Image:
+    """The picture as a viewer shows it, made with Pillow alone."""
+    if image.mode.startswith("I;16"):
+        return Image.fromarray((np.asarray(image) >> 8).astype(np.uint8))
+    white = Image.new("RGBA", image.size, "white")
+    return Image.alpha_composite(white, image.convert("RGBA"))
+
+
+def _png(pixels: np.ndarray, bits: int, colour: int, *chunks) -> bytes:
+    """A PNG of big-endian samples, with any ``chunks`` before them."""
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        crc = struct.pack(">I", zlib.crc32(kind + body))
+        return struct.pack(">I", len(body)) + kind + body + crc
+
+    height, width = pixels.shape[:2]
+    head = struct.pack(">IIBBBBB", width, height, bits, colour, 0, 0, 0)
+    rows = b"".join(b"\0" + row.tobytes() for row in pixels)
+    chunks = [(b"IHDR", head), *chunks, (b"IDAT", zlib.compress(rows)), (b"IEND", b"")]
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunk(*c) for c in chunks)
+
+
+# Every set of masks Pillow reads a 32-bit BMP with: red, green, blue, alpha.
+BMP_MASKS = [
+    (0xFF0000, 0xFF00, 0xFF, 0),
+    (0xFF000000, 0xFF0000, 0xFF00, 0),
+    (0xFF000000, 0xFF00, 0xFF, 0),
+    (0xFF000000, 0xFF0000, 0xFF00, 0xFF),
+    (0xFF, 0xFF00, 0xFF0000, 0xFF000000),
+    (0xFF0000, 0xFF00, 0xFF, 0xFF000000),
+    (0xFF000000, 0xFF00, 0xFF, 0xFF0000),
+    (0, 0, 0, 0),
+]
+
+
+def _transparent_cases(folder: str) -> list[str]:
+    """Pictures of 224 by 224, which CLIP's resize leaves alone, so its input
+    holds every pixel. The RGBA ones hold every colour with every alpha."""
+    i = np.arange(224 * 224).reshape(224, 224)
+    colours = [(i // 256 * 3 + k) % 256 for k in range(3)]
+    rgba = np.stack([*colours, i % 256], -1).astype(np.uint8)
+    rgb = rgba[..., :3]
+    deep = (i * 13 % 65536).astype(np.uint16)
+    # 16-bit samples with `rgba` as their high bytes and noise as their low.
+    wide = np.random.default_rng(5).integers(0, 256, (224, 224, 4, 2), np.uint8)
+    wide[..., 0] = rgba
+    paths = []
+
+    def save(name: str, picture, **options) -> None:
+        paths.append(os.path.join(folder, name))
+        if isinstance(picture, np.ndarray):
+            picture = Image.fromarray(picture)
+        picture.save(paths[-1], **options)
+
+    def write(name: str, data: bytes) -> None:
+        paths.append(os.path.join(folder, name))
+        with open(paths[-1], "wb") as file:
+            file.write(data)
+
+    turned = Image.Exif()
+    turned[0x0112] = 6
+    save("rgba.png", rgba, exif=turned.tobytes())
+    save("la.png", rgba[..., 2:])
+    save("deep.png", deep)
+    save("grey-key.png", rgba[..., 0], transparency=7)
+    save("bit-key.png", rgba[..., 0] > 127, transparency=0)
+    save("rgb-key.png", rgb, transparency=(3, 4, 5))
+    write("rgba16.png", _png(wide, 16, 6))
+    key = struct.pack(">3H", 3, 4, 5)
+    write("rgb16-key.png", _png(wide[:, :, :3], 16, 2, (b"tRNS", key)))
+    save("exact.webp", rgba, lossless=True, exact=True)
+    # With EXIF, the file and the picture in it each say if there is alpha.
+    save("exif.webp", rgba, lossless=True, exact=True, exif=turned.tobytes())
+    save("lossy.webp", rgba, quality=80)
+    save("rgba.avif", rgba)
+    save("rgba.heic", rgba)
+    size = (224, 224)
+    premultiplied = pillow_heif.from_bytes("RGBa", size, rgba.tobytes())
+    save("premultiplied.heic", premultiplied, quality=80)
+    save("deep.heic", pillow_heif.from_bytes("I;16", size, deep.tobytes()))
+    for name, colours, options in (
+        ("alphas.png", 64, {"transparency": bytes(range(3, 53))}),
+        ("alphas4.png", 16, {"transparency": bytes(range(3, 253, 20))}),
+        ("key.png", 64, {"transparency": 9}),
+        ("key.gif", 64, {"transparency": 9}),
+    ):
+        save(name, Image.fromarray(rgb).quantize(colours), **options)
+
+    save("rgba-lzw.tif", rgba, compression="tiff_lzw")
+    save("la.tif", rgba[..., 2:])
+    save("deep.tif", deep)
+    palette = Image.fromarray(rgb).quantize(64).convert("PA")
+    palette.putalpha(Image.fromarray(rgba[..., 3]))
+    save("pa.tif", palette)
+    save("rgba.tif", rgba)
+
+    def patched(name: str, source: str, *patches: tuple[bytes, bytes]) -> None:
+        with open(os.path.join(folder, source), "rb") as file:
+            data = file.read()
+        for old, new in patches:
+            assert data.count(old) == 1, name
+            data = data.replace(old, new)
+        write(name, data)
+
+    def tag(number: int, value: int, kind: int = 3) -> bytes:
+        return struct.pack("<HHII", number, kind, 1, value)
+
+    # The fourth sample as something else than alpha, and as an alpha the
+    # colours are multiplied by.
+    patched("rgbx.tif", "rgba.tif", (tag(338, 2), tag(338, 0)))
+    patched("premultiplied.tif", "rgba.tif", (tag(338, 2), tag(338, 1)))
+    # One strip of 99 rows: Pillow leaves the rows below it transparent.
+    patched("short.tif", "la.tif", (tag(278, 224, 4), tag(278, 99, 4)))
+    # 16-bit samples, stored low byte first.
+    patched(
+        "rgba16.tif",
+        "rgba.tif",
+        (struct.pack("<4H", 8, 8, 8, 8), struct.pack("<4H", 16, 16, 16, 16)),
+        (rgba.tobytes(), wide[..., ::-1].tobytes()),
+    )
+
+    # Pillow writes a BMP without the mask that makes the fourth byte alpha.
+    head = struct.pack("<IiiHHIIiiII", 56, 224, -224, 1, 32, 3, 0, 0, 0, 0, 0)
+    head = b"BM" + struct.pack("<IHHI", 0, 0, 0, 70) + head
+    for n, masks in enumerate(BMP_MASKS):
+        write(f"masks{n}.bmp", head + struct.pack("<4I", *masks) + rgba.tobytes())
+    return paths
+
+
+def test_viewer_colours_are_pillows_over_white(tmp_path):
+    paths = _transparent_cases(str(tmp_path))
+    inputs, hashes, errors = libpixlstash.clip_prepare_files(paths, viewer_colours=True)
+    assert errors == {}
+    for i, path in enumerate(paths):
+        with Image.open(path) as image:
+            want, want_hash = _task(_over_white(exif_transposed(image)))
+        assert np.array_equal(inputs[i], want), path
+        assert hashes[i] == want_hash, path
+
+
+def _palette_png(alphas: bytes, palette: bytes) -> bytes:
+    """A 2 by 2 PNG of the palette entries 0 to 3."""
+    chunks = [(b"PLTE", palette)] if palette else []
+    pixels = np.arange(4, dtype=np.uint8).reshape(2, 2)
+    return _png(pixels, 8, 3, *chunks, (b"tRNS", alphas))
+
+
+def test_odd_palettes_have_pillows_viewer_colours(tmp_path):
+    """Alphas past the end of the palette, and the last alpha Pillow loses
+    where it reads as a newline."""
+    paths = [tmp_path / name for name in ("past.png", "newline.png", "none.png")]
+    paths[0].write_bytes(_palette_png(b"\x40\x80\xc0\x20", bytes(range(90, 96))))
+    paths[1].write_bytes(_palette_png(b"\xff\0\n", bytes(range(90, 102))))
+    paths[2].write_bytes(_palette_png(b"\x40", b""))
+    inputs, _, errors = libpixlstash.clip_prepare_files(paths, viewer_colours=True)
+    assert list(errors) == [2] and type(errors[2]) is ValueError
+    for i, path in enumerate(paths[:2]):
+        with Image.open(path) as image:
+            want, _ = _task(_over_white(image))
+        assert np.array_equal(inputs[i], want), path
+
+
+def test_a_cmyk_picture_has_no_viewer_colours(tmp_path):
+    paths = [tmp_path / "a.jpg", tmp_path / "a.tif"]
+    for path in paths:
+        Image.new("CMYK", (8, 8), (90, 60, 30, 9)).save(path)
+    _, _, errors = libpixlstash.clip_prepare_files(paths, viewer_colours=True)
+    assert sorted(errors) == [0, 1]
+    assert all(type(e) is ValueError and "CMYK" in str(e) for e in errors.values())
+    assert libpixlstash.clip_prepare_files(paths)[2] == {}
 
 
 def test_the_hash_is_the_tasks_on_any_rgb_frame():

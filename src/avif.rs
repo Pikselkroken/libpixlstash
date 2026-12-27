@@ -13,7 +13,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 
-use crate::decode::{DecodeError, extend_rgb, large_decode, with_capacity};
+use crate::decode::{DecodeError, large_decode, with_capacity};
 use crate::exif::{Metadata, exif_orientation_equals};
 use crate::image::{Image, check_size};
 
@@ -159,14 +159,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<(Image, u16), DecodeError> {
     // SAFETY: the shim wrote every byte.
     unsafe { pixels.set_len(len) };
     drop(decoder);
-    let rgb = if channels == 3 {
-        pixels
-    } else {
-        let mut rgb = with_capacity(width * height * 3)?;
-        extend_rgb(&mut rgb, &pixels, channels);
-        rgb
-    };
-    Ok((Image::new(width, height, 3, rgb)?, orientation))
+    Ok((Image::new(width, height, channels, pixels)?, orientation))
 }
 
 /// The orientation `exif_transposed` reads after Pillow's plugin opens the

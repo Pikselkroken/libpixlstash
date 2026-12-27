@@ -38,8 +38,8 @@
 //! `within_budget`.
 
 use crate::decode::{
-    DecodeError, corrupt, decode_jpeg, decode_jpeg_unconverted, index_at, jpeg_size, large_decode,
-    truncated, with_capacity,
+    Colours, DecodeError, cmyk_in_viewer_colours, corrupt, decode_jpeg, decode_jpeg_unconverted,
+    index_at, jpeg_size, large_decode, truncated, with_capacity,
 };
 use crate::exif::{self, Entry};
 use crate::image::check_size;
@@ -169,7 +169,7 @@ enum Layout {
     Bilevel { white_is_zero: bool },
     /// `L;2`, `L;4`, `L` and their inverted forms.
     Grey { bits: u8, invert: bool },
-    /// `LX`, `LA`: grey and one more byte, dropped.
+    /// `LX`, `LA`: grey and one more byte, its alpha or dropped.
     GreyAndMore,
     /// `I;16`, `I;16B`: clipped at 255.
     Grey16,
@@ -354,12 +354,21 @@ struct Unpacker {
     /// are read little-endian whatever the file says.
     float_little: bool,
     lookup: [[u8; 3]; 256],
+    /// [`Colours::Plain`] too for an extra sample that is not alpha.
+    colours: Colours,
 }
 
 impl Unpacker {
     /// The RGB of a pixel whose stored samples are all zero.
     fn zero(&self) -> [u8; 3] {
         match self.layout {
+            Layout::GreyAndMore
+            | Layout::Palette { step: 2, .. }
+            | Layout::Rgb { samples: 4.., .. }
+                if self.colours == Colours::Viewer =>
+            {
+                [255; 3]
+            }
             Layout::Palette { .. } => self.lookup[0],
             Layout::Cmyk { .. } => [255; 3],
             _ => [0; 3],
@@ -393,19 +402,24 @@ impl Unpacker {
                 }
             }
             Layout::GreyAndMore => {
-                for (px, s) in pixels.zip(src.as_chunks::<2>().0) {
-                    px.fill(s[0]);
+                for (px, &[v, a]) in pixels.zip(src.as_chunks().0) {
+                    *px = self.colours.rgba([v, v, v, a]);
                 }
             }
             Layout::Grey16 => {
-                for (px, s) in pixels.zip(src.as_chunks::<2>().0) {
-                    let (high, low) = if self.big { (s[0], s[1]) } else { (s[1], s[0]) };
-                    px.fill(if high == 0 { low } else { 255 });
+                for (px, &s) in pixels.zip(src.as_chunks().0) {
+                    let v = if self.big {
+                        u16::from_be_bytes(s)
+                    } else {
+                        u16::from_le_bytes(s)
+                    };
+                    px.fill(self.colours.grey16(v));
                 }
             }
             Layout::Palette { bits: 8, step } => {
                 for (px, s) in pixels.zip(src.chunks_exact(usize::from(step))) {
-                    px.copy_from_slice(&self.lookup[usize::from(s[0])]);
+                    let [r, g, b] = self.lookup[usize::from(s[0])];
+                    *px = self.colours.rgba([r, g, b, *s.get(1).unwrap_or(&255)]);
                 }
             }
             Layout::Palette { bits, .. } => {
@@ -424,22 +438,19 @@ impl Unpacker {
                     if wide { self.high(&s[i * 2..]) } else { s[i] }
                 };
                 for (px, s) in pixels.zip(src.chunks_exact(usize::from(samples) * width)) {
-                    let rgb = [sample(s, 0), sample(s, 1), sample(s, 2)];
-                    if !premultiplied {
-                        px.copy_from_slice(&rgb);
-                        continue;
+                    let mut rgb = [sample(s, 0), sample(s, 1), sample(s, 2)];
+                    let alpha = if samples > 3 { sample(s, 3) } else { 255 };
+                    if premultiplied && alpha != 255 {
+                        // Pillow's unpackRGBa.
+                        let a = u32::from(alpha);
+                        rgb = rgb.map(|c| {
+                            (u32::from(c) * 255)
+                                .checked_div(a)
+                                .map_or(0, |v| v.min(255) as u8)
+                        });
                     }
-                    // Pillow's unpackRGBa.
-                    let a = u32::from(sample(s, 3));
-                    match a {
-                        0 => px.fill(0),
-                        255 => px.copy_from_slice(&rgb),
-                        _ => {
-                            for (o, &c) in px.iter_mut().zip(&rgb) {
-                                *o = (u32::from(c) * 255 / a).min(255) as u8;
-                            }
-                        }
-                    }
+                    let [r, g, b] = rgb;
+                    *px = self.colours.rgba([r, g, b, alpha]);
                 }
             }
             Layout::Float => {
@@ -506,6 +517,11 @@ enum Codec {
 /// compression this does not read, [`DecodeError::Corrupt`] for a damaged
 /// file, and [`DecodeError::OutOfMemory`].
 pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+    decode_as(data, Colours::Plain)
+}
+
+/// [`decode`], in the colours asked for.
+pub(crate) fn decode_as(data: &[u8], colours: Colours) -> Result<Image, DecodeError> {
     if !sniff(data) {
         return Err(DecodeError::Format);
     }
@@ -650,11 +666,19 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     } else {
         [[0; 3]; 256]
     };
+    if colours == Colours::Viewer && matches!(layout, Layout::Cmyk { .. }) {
+        return Err(cmyk_in_viewer_colours());
+    }
     let unpacker = Unpacker {
         layout,
         big,
         float_little: !big || codec.is_some(),
         lookup,
+        colours: if extra.first() == Some(&0) {
+            Colours::Plain
+        } else {
+            colours
+        },
     };
 
     let _large = large_decode(width * height * 6);

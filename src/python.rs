@@ -641,20 +641,37 @@ fn rows<'py>(
 ///
 /// ``workers`` pictures are prepared at a time, without the GIL; by default
 /// one per core. Setting ``cancel`` stops the batch between pictures.
+///
+/// By default a picture has the colours Pillow's ``convert("RGB")`` gives.
+/// With ``viewer_colours``, it has those a viewer shows: a transparent
+/// picture is put over white with Pillow's ``Image.alpha_composite``, and
+/// 16-bit grey keeps its high byte instead of clipping at 255. Every CMYK
+/// picture then fails with a ``ValueError``, because its colours need its ICC
+/// profile and this module applies none.
+///
+/// In both modes, a ``ValueError`` does not always mean a damaged file.
+/// Pillow opens some files that fail here, for example a fax or planar TIFF
+/// and a 12-bit grey TIFF. A caller that needs these should use Pillow.
 #[pyfunction]
-#[pyo3(signature = (paths, workers = None, cancel = None))]
+#[pyo3(signature = (paths, workers = None, cancel = None, *, viewer_colours = false))]
 fn clip_prepare_files<'py>(
     py: Python<'py>,
     paths: Vec<PathBuf>,
     workers: Option<usize>,
     cancel: Option<Py<Cancel>>,
+    viewer_colours: bool,
 ) -> PyResult<Prepared<'py>> {
+    let colours = if viewer_colours {
+        crate::decode::Colours::Viewer
+    } else {
+        crate::decode::Colours::Plain
+    };
     no_panic(|| {
         let workers = batch_threads(workers, paths.len())?;
         let never = AtomicBool::new(false);
         let results = py.detach(|| {
             let flag = cancel.as_ref().map_or(&never, |c| &c.get().set);
-            prepare::clip_prepare_files(&paths, workers, flag)
+            prepare::clip_prepare_files(&paths, colours, workers, flag)
         });
         prepared(py, results)
     })
