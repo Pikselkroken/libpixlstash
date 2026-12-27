@@ -316,6 +316,26 @@ def test_a_jpeg_with_damaged_scan_data_opens_as_in_pillow():
 
 
 @pytest.mark.parametrize(
+    "junk", [bytes(8), b"\xab\xff", b"\xff\0"], ids=["zeros", "ab-ff", "ff-00"]
+)
+def test_a_jpeg_with_stray_bytes_between_segments_opens_as_in_pillow(junk):
+    """libjpeg-turbo and Pillow skip to the next marker, so the pixels and
+    the EXIF behind the stray bytes are still read."""
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    out = io.BytesIO()
+    _photo(np.random.default_rng(3), random.Random(3), 40, 24).save(
+        out, "JPEG", exif=exif
+    )
+    data = out.getvalue()
+    # Byte 20 is the end of APP0; the EXIF segment follows.
+    data = data[:20] + junk + data[20:]
+    pixels, orientation = libpixlstash.decode(data)
+    np.testing.assert_array_equal(pixels, _pillow_rgb(data))
+    assert orientation == 6
+
+
+@pytest.mark.parametrize(
     "data",
     [
         b"",

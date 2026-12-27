@@ -207,6 +207,9 @@ Known limits, all on damaged files:
   can differ from Pillow's. In a sweep of random bit flips, 62 of about 700
   damaged JPEGs opened with different pixels, and 14 that Pillow refused
   opened here.
+- A damaged JPEG whose inverse DCT overflows 16 bits can differ from Pillow
+  in some pixels, or in much of the picture. libjpeg-turbo itself gives
+  different pixels there on different processors.
 - A PNG cut within the last two bytes of its compressed data opens in Pillow
   and is refused here. A PNG with a bad CRC where Pillow does not check one
   (the pixel chunks' own) is refused here too.

@@ -726,7 +726,9 @@ def test_a_ycbcr_jpeg_strip_turns_to_rgb_as_in_pillow(sampling):
     assert _assert_same(_tiff([strip], tags), f"YCbCr {sampling}") == "same"
 
 
-@pytest.mark.parametrize("compression", ["jpeg", "jpeg-rgb", "tiff_lzw"])
+@pytest.mark.parametrize(
+    "compression", ["jpeg", "jpeg-rgb", "jpeg-rgb-stray-bytes", "tiff_lzw"]
+)
 def test_jpeg_and_lzw_tiles_decode_as_in_pillow(compression):
     """Tiles past the picture's right and bottom edges. Pillow's writer
     makes no tiles. An RGB JPEG tile is decoded without colour conversion."""
@@ -740,10 +742,13 @@ def test_jpeg_and_lzw_tiles_decode_as_in_pillow(compression):
             if compression.startswith("jpeg")
             else _libtiff_strip(raw, tile, tile, compression)
         )
+    if compression == "jpeg-rgb-stray-bytes":
+        # Zeros after APP0, which libjpeg skips.
+        tiles = [t[:20] + bytes(8) + t[20:] for t in tiles]
     tags = {322: (4, [tile]), 323: (4, [tile])}
     if compression == "jpeg":
         tags |= _rgb_tags(width, height, 7) | {262: (3, [6]), 530: (3, [2, 2])}
-    elif compression == "jpeg-rgb":
+    elif compression.startswith("jpeg-rgb"):
         tags |= _rgb_tags(width, height, 7)
     else:
         tags |= _rgb_tags(width, height, 5)

@@ -14,6 +14,8 @@
 //! The blocks come from where Pillow takes them: JPEG APP1 segments, the PNG
 //! `eXIf` chunk and text chunks, and the WebP `EXIF` and `XMP ` chunks.
 
+use crate::decode::next_marker;
+
 /// Pillow's `MAX_TEXT_CHUNK`: a compressed PNG text chunk that inflates to
 /// more than this is skipped, as the backend's PNG reader skips it.
 const MAX_TEXT_CHUNK: usize = 1024 * 1024;
@@ -397,24 +399,19 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Pillow's JPEG reader collects it.
 pub(crate) fn jpeg_metadata(data: &[u8]) -> Metadata {
     let mut meta = Metadata::default();
-    let mut at = 2; // after SOI
-    while at + 4 <= data.len() {
-        if data[at] != 0xFF {
-            break;
-        }
-        let marker = data[at + 1];
-        if marker == 0xFF {
-            at += 1; // fill byte
-            continue;
-        }
+    let mut from = 2; // after SOI
+    while let Some((at, marker)) = next_marker(data, from) {
         if marker == 0xDA || marker == 0xD9 {
             break; // start of scan, or end of image
         }
         if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
-            at += 2;
+            from = at + 2;
             continue;
         }
-        let len = usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]]));
+        let Some(&[high, low]) = data.get(at + 2..at + 4) else {
+            break;
+        };
+        let len = usize::from(u16::from_be_bytes([high, low]));
         if len < 2 || at + 2 + len > data.len() {
             break;
         }
@@ -430,7 +427,7 @@ pub(crate) fn jpeg_metadata(data: &[u8]) -> Metadata {
                 meta.xmp = Some(xmp.to_vec());
             }
         }
-        at += 2 + len;
+        from = at + 2 + len;
     }
     meta
 }

@@ -39,7 +39,7 @@
 
 use crate::decode::{
     DecodeError, corrupt, decode_jpeg, decode_jpeg_unconverted, index_at, jpeg_size, large_decode,
-    truncated, with_capacity,
+    next_marker, truncated, with_capacity,
 };
 use crate::exif::{self, Entry};
 use crate::image::check_size;
@@ -1608,14 +1608,12 @@ fn jpeg(
 
 /// Whether every component of the JPEG's frame has sampling factors of 1.
 fn jpeg_is_unsampled(data: &[u8]) -> bool {
-    let mut at = 2; // after SOI
-    while at + 4 <= data.len() {
-        if data[at] != 0xFF {
-            return false;
-        }
-        match data[at + 1] {
-            0xFF => at += 1,
-            0x01 | 0xD0..=0xD8 => at += 2,
+    let mut from = 2; // after SOI
+    while let Some((at, marker)) = next_marker(data, from) {
+        match marker {
+            0x01 | 0xD0..=0xD8 => from = at + 2,
+            // No frame header can follow these.
+            0xD9 | 0xDA => return false,
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 let Some(&count) = data.get(at + 9) else {
                     return false;
@@ -1623,7 +1621,12 @@ fn jpeg_is_unsampled(data: &[u8]) -> bool {
                 return (0..usize::from(count))
                     .all(|i| data.get(at + 10 + i * 3 + 1) == Some(&0x11));
             }
-            _ => at += 2 + usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]])),
+            _ => {
+                let Some(&[high, low]) = data.get(at + 2..at + 4) else {
+                    return false;
+                };
+                from = at + 2 + usize::from(u16::from_be_bytes([high, low]));
+            }
         }
     }
     false

@@ -540,19 +540,35 @@ fn ends_after_scan(data: &[u8]) -> bool {
     first_scan(data).is_some_and(|at| data[at..].windows(2).any(|w| w == [0xFF, 0xD9]))
 }
 
+/// The next JPEG marker at or after `from`: where its `FF` is, and its code.
+/// As libjpeg-turbo and Pillow do, stray bytes before it are skipped, `FF 00`
+/// among them, and a run of `FF` is padding.
+pub(crate) fn next_marker(data: &[u8], from: usize) -> Option<(usize, u8)> {
+    let mut at = from;
+    loop {
+        at += data.get(at..)?.iter().position(|&b| b == 0xFF)?;
+        match *data.get(at + 1)? {
+            0xFF => at += 1,
+            0x00 => at += 2,
+            code => return Some((at, code)),
+        }
+    }
+}
+
 /// Where the first scan's marker is, if the segments up to it can be walked.
 fn first_scan(data: &[u8]) -> Option<usize> {
-    let mut at = 2; // after SOI
-    while at + 4 <= data.len() {
-        if data[at] != 0xFF {
-            return None;
-        }
-        match data[at + 1] {
-            0xFF => at += 1, // fill byte
+    let mut from = 2; // after SOI
+    while let Some((at, marker)) = next_marker(data, from) {
+        match marker {
             0xDA => return Some(at),
-            0x01 | 0xD0..=0xD8 => at += 2,
+            0x01 | 0xD0..=0xD8 => from = at + 2,
             0xD9 => return None,
-            _ => at += 2 + usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]])),
+            _ => {
+                let &[high, low] = data.get(at + 2..at + 4)? else {
+                    return None;
+                };
+                from = at + 2 + usize::from(u16::from_be_bytes([high, low]));
+            }
         }
     }
     None
