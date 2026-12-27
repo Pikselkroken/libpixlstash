@@ -1,7 +1,8 @@
 # Every push to main and every pull request: the Rust checks, then the Python
 # module built on Linux (x86-64 and aarch64), Apple Silicon macOS and Windows
 # and tested against Pillow, OpenCV, pillow-heif and ONNX Runtime
-# (tests/requirements.txt), on Python 3.12 and, on x86-64 Linux, on 3.11 too.
+# (tests/requirements.txt), on Python 3.12 and, on x86-64 Linux, on 3.11 and
+# 3.14 too.
 
 name: CI
 
@@ -53,9 +54,13 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
         python: ['3.12']
         # 3.11: the oldest Python the wheel supports (pyproject.toml).
+        # 3.14: the newest one that every pin in tests/requirements.txt has a
+        # wheel for. onnxruntime 1.32.0 and pyyaml 6.0.3 have none for 3.15.
         include:
           - os: ubuntu-24.04
             python: '3.11'
+          - os: ubuntu-24.04
+            python: '3.14'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
