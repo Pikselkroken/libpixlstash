@@ -210,6 +210,10 @@ Known limits, all on damaged files:
 - A PNG cut within the last two bytes of its compressed data opens in Pillow
   and is refused here. A PNG with a bad CRC where Pillow does not check one
   (the pixel chunks' own) is refused here too.
+- A palette PNG whose palette is empty or ends inside a colour is refused
+  here. Pillow opens it if the palette has at most 770 bytes. The PNG standard
+  calls it an error. Any other PNG with a palette of under 3 or over 768 bytes
+  is refused here too, and opens in Pillow.
 - Only the first frame of an animation is decoded. PixlStash reads
   animations through its video path.
 - libtiff refuses some broken TIFF directories, such as an entry that

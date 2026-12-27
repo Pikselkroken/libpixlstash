@@ -365,6 +365,21 @@ def _png(width: int, height: int, depth: int, colour: int, extra: bytes, idat: b
     )
 
 
+@pytest.mark.parametrize("size", [4, 767])
+def test_a_png_palette_that_ends_inside_a_colour_is_refused(size):
+    """Pillow opens it and drops the spare bytes. The PNG standard calls it an
+    error, and the ``png`` crate panics on it."""
+    palette = (bytes(range(256)) * 3)[:size]
+    rows = zlib.compress(bytes(30))
+    data = _png(5, 5, 8, 3, _chunk(b"PLTE", palette), rows)
+    assert _pillow_rgb(data).shape == (5, 5, 3)
+    with pytest.raises(ValueError, match="palette"):
+        libpixlstash.decode(data)
+    # A true-colour picture does not use its palette, so it still opens.
+    data = _png(5, 5, 8, 2, _chunk(b"PLTE", palette), zlib.compress(bytes(80)))
+    np.testing.assert_array_equal(libpixlstash.decode(data)[0], _pillow_rgb(data))
+
+
 def _zeros_zlib(size: int) -> bytes:
     """A zlib stream of ``size`` zero bytes, made without compressing them
     all: a block flushed with Z_FULL_FLUSH does not refer back, so the same

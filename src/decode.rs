@@ -577,6 +577,11 @@ fn decode_png(data: &[u8]) -> Result<Image, DecodeError> {
     let stored = header.color_type;
     check_size(width, height)?;
     let mut reader = decoder.read_info().map_err(corrupt)?;
+    // png 0.18.1 panics when it expands a palette that ends inside a colour.
+    let ragged = |palette: &[u8]| !palette.len().is_multiple_of(3);
+    if stored == ColorType::Indexed && reader.info().palette.as_deref().is_some_and(ragged) {
+        return Err(corrupt("the palette's length is not a multiple of 3"));
+    }
     let mut buffer = zeroed(
         reader
             .output_buffer_size()
