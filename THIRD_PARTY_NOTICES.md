@@ -37,6 +37,10 @@ A built wheel holds libheif and libde265, so the wheel as a whole carries
 their LGPL-3.0-or-later as well as this crate's Apache-2.0. A Rust program
 that leaves the `native` feature off links neither.
 
+`build.py` changes how libavif searches the lists in a file, makes room for them
+and reads Exif and XMP, so that a small file with very long lists opens quickly
+and in less memory.
+
 ### Where to get the source
 
 The LGPL lets you change libheif or libde265 and relink the module against

@@ -224,6 +224,13 @@ Known limits, all on damaged files:
   refused before the values are read. Pillow opens two rare kinds of such
   files: more than 524,288 tiles smaller than the 16 by 16 pixels TIFF
   allows, and more than 524,288 one-row strips under 43 pixels wide.
+- An AVIF that lists very many items, or an animation with very many chunks,
+  opens quickly here. `native/build.py` changes how libavif searches these
+  lists, and the result stays the same. In Pillow the time grows with the
+  square of their length: a 600 KB file with 60,000 items takes about ten
+  seconds, and a 0.8 MB file with 5,500 Exif items that name the same bytes
+  takes about 11.
+- The items an AVIF lists take memory: a 5 MB file can take about 700 MB.
 - TIFF LZW is 1.4 to 2 times slower than libtiff's, depending on the
   picture. Deflate and PackBits are as fast or faster.
 - HEIC, HEIF and AVIF are checked against Pillow on x86-64 Linux only.

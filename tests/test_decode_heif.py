@@ -11,12 +11,15 @@ premultiplied alpha, grey, 10 and 12 bits, grids, rotation boxes, and EXIF
 and XMP orientations with and without them.
 """
 
+import functools
 import importlib.metadata
+import io
 import os
 import random
 import struct
 import sys
 import tempfile
+import time
 
 import libpixlstash
 import numpy as np
@@ -25,6 +28,7 @@ import pytest
 from PIL import Image
 
 from reference import exif_transposed
+from test_decode import _decode_under_a_memory_limit, linux_only
 
 pillow_heif.register_heif_opener()
 
@@ -367,6 +371,367 @@ def test_a_damaged_file_opens_as_in_pillow_or_both_refuse_it(
         finally:
             os.unlink(path)
     assert outcomes
+
+
+def _box(kind: str, *parts: bytes) -> bytes:
+    body = b"".join(parts)
+    return struct.pack(">I4s", 8 + len(body), kind.encode()) + body
+
+
+@functools.cache
+def _av1(mode: str) -> tuple[bytes, bytes]:
+    """The AV1 frame of a 64x64 picture, and the ``av1C`` box that goes with it."""
+    out = io.BytesIO()
+    picture = Image.fromarray(_picture(64, 64)).convert(mode)
+    picture.save(out, "AVIF", quality=60, speed=10)
+    avif = out.getvalue()
+    config = avif.index(b"av1C") - 4
+    size = struct.unpack_from(">I", avif, config)[0]
+    return avif[avif.index(b"mdat") + 4 :], avif[config : config + size]
+
+
+def _avif_of_items(items, references=(), order="", group=(), places=()) -> bytes:
+    """An AVIF that lists ``items``, each an id and a kind. The first is the
+    picture: one frame, or a grid of at most 256 rows. The kind of an Exif item
+    is its data, as a tuple of the parts to store.
+
+    ``references`` are (type, from id, to ids). ``order`` is the order of the
+    boxes that name items, ``group`` the ids in an ``altr`` group, and
+    ``places`` more ids for ``iloc``, which says where each item's data is."""
+    (colour, colour_config), (grey, grey_config) = _av1("RGB"), _av1("L")
+    main = items[0][0]
+    cells = sum(len(to) for kind, by, to in references if (kind, by) == ("dimg", main))
+    rows = max(1, min(cells, 256))
+    columns = max(1, cells // rows)
+    grid = struct.pack(">4B2H", 0, 0, rows - 1, columns - 1, columns * 64, rows * 64)
+    properties = [
+        _box("ispe", struct.pack(">3I", 0, 64, 64)),
+        colour_config,
+        grey_config,
+        _box("auxC", bytes(4), b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0"),
+        _box("ispe", struct.pack(">3I", 0, columns * 64, rows * 64)),
+    ]
+    # The type, data and properties of each kind. 0x80 marks a property a
+    # reader must know.
+    kinds = {
+        "colour": (b"av01", (colour,), b"\1\x82"),
+        "alpha": (b"av01", (grey,), b"\1\x83\4"),
+        "alpha without av1C": (b"av01", (grey,), b"\1\4"),
+        "colour, 40 properties": (b"av01", (colour,), b"\1" * 39 + b"\x82"),
+        "grid": (b"grid", (grid,), b"\5"),
+    }
+    listed = [
+        (i, b"Exif", kind, b"")
+        if isinstance(kind, tuple)
+        else (i, *kinds.get(kind, (kind.encode(), (colour,), b"")))
+        for i, kind in items
+    ]
+    exif = (part for _, kind, parts, _ in listed if kind == b"Exif" for part in parts)
+    stored = list(dict.fromkeys([colour, grey, grid, *exif]))
+    data = b"".join(stored)
+
+    def meta(start: int) -> bytes:
+        """The ``meta`` box, for a file whose data starts at ``start``."""
+        at = {
+            part: struct.pack(">II", start + data.index(part), len(part))
+            for part in stored
+        }
+        extents = [
+            struct.pack(">IHHH", i, 0, 0, len(parts)) + b"".join(at[p] for p in parts)
+            for i, _, parts, _ in listed
+        ]
+        extents += [struct.pack(">IHHH", i, 0, 0, 0) for i in places]
+        infos = [
+            _box("infe", struct.pack(">IIH4sx", 3 << 24, i, 0, kind))
+            for i, kind, _, _ in listed
+        ]
+        used = [struct.pack(">IB", i, len(p)) + p for i, _, _, p in sorted(listed)]
+        named = [
+            _box(kind, struct.pack(f">IH{len(to)}I", by, len(to), *to))
+            for kind, by, to in references
+        ]
+        together = struct.pack(f">III{len(group)}I", 0, 99, len(group), *group)
+        boxes = {
+            "pitm": [struct.pack(">II", 1 << 24, main)],
+            "iloc": [struct.pack(">IHI", 2 << 24, 0x4400, len(extents)), *extents],
+            "iinf": [struct.pack(">II", 1 << 24, len(infos)), *infos],
+            "iref": [struct.pack(">I", 1 << 24), *named],
+            "iprp": [
+                _box("ipco", *properties),
+                _box("ipma", struct.pack(">II", 1 << 24, len(used)), *used),
+            ],
+            "grpl": [_box("altr", together)] if group else [],
+        }
+        return _box(
+            "meta",
+            bytes(4),
+            _box("hdlr", bytes(8), b"pict", bytes(13)),
+            *(_box(kind, *boxes[kind]) for kind in (order or " ".join(boxes)).split()),
+        )
+
+    brands = b"avifmif1miaf" + b"tmap" * any(kind == "tmap" for _, kind in items)
+    head = _box("ftyp", b"avif", bytes(4), brands)
+    return head + meta(len(head) + len(meta(0)) + 8) + _box("mdat", data)
+
+
+def _grid_with_alpha(ids, second=()) -> tuple[list, list]:
+    """The items and references of a grid whose cells each have an alpha item.
+    ``ids`` are the grid's, its cells' and their alphas'. ``second`` are more
+    alphas, for the first cells."""
+    count = len(ids) // 2
+    main, cells, alphas = ids[0], ids[1 : count + 1], [*ids[count + 1 :], *second]
+    items = [(main, "grid"), *((i, "colour") for i in cells)]
+    items += [(i, "alpha") for i in alphas]
+    of_cells = [("auxl", a, [c]) for a, c in zip(alphas, [*cells, *cells])]
+    return items, [("dimg", main, cells), *of_cells]
+
+
+ONE, TOP = [(1, "colour")], 0xFFFFFFFF
+# What Pillow and the crate do, and the arguments for _avif_of_items.
+ITEM_LISTS = {
+    "one-item": ("same", ONE),
+    "alpha": ("same", [*ONE, (2, "alpha")], [("auxl", 2, [1])]),
+    "two-alphas": (
+        "same",
+        [*ONE, (7, "alpha"), (3, "alpha")],
+        [("auxl", 3, [1]), ("auxl", 7, [1])],
+    ),
+    "grid": (
+        "same",
+        [(1, "grid"), (2, "colour"), (3, "colour")],
+        [("dimg", 1, [3, 2])],
+    ),
+    "grid-with-alpha": ("same", *_grid_with_alpha([1, 2, 3, 4, 5, 6, 7])),
+    "many-properties": (
+        "same",
+        [(1, "grid"), (2, "colour, 40 properties"), (3, "colour, 40 properties")],
+        [("dimg", 1, [2, 3])],
+    ),
+    "ids-in-no-order": ("same", *_grid_with_alpha([9, 4, 12, 2, 8, 1, 3])),
+    "large-ids": (
+        "same",
+        *_grid_with_alpha([TOP, TOP - 1, 1 << 31, 1 << 30, TOP >> 1, 3 << 30, 1]),
+    ),
+    "same-low-bits": ("same", *_grid_with_alpha([i << 24 for i in range(1, 8)])),
+    "named-before-listed": (
+        "same",
+        *_grid_with_alpha([1, 5, 4, 3, 2]),
+        "grpl iprp iref pitm iinf iloc",
+    ),
+    "cell-with-two-alphas": (
+        "both refuse",
+        *_grid_with_alpha([1, 2, 3, 4, 5], second=[6]),
+    ),
+    "names-ids-not-listed": ("same", ONE, [("cdsc", 8, [1]), ("dimg", 9, [TOP, 6])]),
+    "tone-mapped": (
+        "same",
+        [*ONE, (2, "tmap"), (3, "alpha")],
+        [("dimg", 2, [1, 3])],
+        "",
+        [2, 1],
+    ),
+    "tone-mapped-of-one": ("both refuse", [*ONE, (2, "tmap")], [("dimg", 2, [1])]),
+    "sample-transform": (
+        "same",
+        [*ONE, (2, "sato"), (3, "colour")],
+        [("dimg", 2, [1, 3])],
+        "",
+        [2, 1],
+    ),
+    "id-twice": ("both refuse", [*ONE, *ONE]),
+    "id-twice-without-data": ("same", ONE, [], "", [], [7, 7]),
+    "id-0": ("both refuse", ONE, [], "", [], [0]),
+    "id-0-named": ("both refuse", ONE, [("cdsc", 2, [0])]),
+}
+
+
+@pytest.mark.parametrize("name", ITEM_LISTS)
+def test_an_avif_item_list_opens_as_in_pillow(name, tmp_path):
+    """Whole, and cut short."""
+    outcome, *arguments = ITEM_LISTS[name]
+    avif = _avif_of_items(*arguments)
+    path = tmp_path / "items.avif"
+    path.write_bytes(avif)
+    assert _compare(str(path)) == outcome
+    for length in range(24, len(avif), 97):
+        path.write_bytes(avif[:length])
+        _compare(str(path))
+
+
+def _many_items(kind: str) -> tuple:
+    if kind == "entries":
+        ids = range(2, 45_002)
+        named = [("cdsc", i, [1]) for i in ids]
+        return [*ONE, *((i, "data") for i in ids)], named
+    if kind == "alpha-of-each-cell":
+        # The last alpha has no settings, so the file is refused, but after
+        # all the searches. To decode this many cells takes seconds.
+        items, named = _grid_with_alpha(range(1, 2 * 32_768 + 2))
+        return [*items[:-1], (items[-1][0], "alpha without av1C")], named
+    if kind == "tone-mapped":
+        ids = range(2, 30_002)
+        named = [("dimg", i, [i + 100_000, i + 200_000]) for i in ids]
+        return [*ONE, *((i, "tmap") for i in ids)], named
+    assert kind == "sample-transform"
+    group = range(100_000, 1_100_000)
+    return [*ONE, *((i, "sato") for i in range(2, 30_002))], [], "", group
+
+
+@pytest.mark.parametrize(
+    "kind", ["entries", "alpha-of-each-cell", "tone-mapped", "sample-transform"]
+)
+def test_an_avif_with_many_items_opens_quickly(kind, tmp_path):
+    """libavif searched its whole list of items for each of them, in five
+    places. These files of 2 to 5 MB took it 20 seconds and more to open. They
+    now take a fraction of a second."""
+    path = tmp_path / "many.avif"
+    path.write_bytes(_avif_of_items(*_many_items(kind)))
+    start = time.monotonic()
+    outcome = _ours(str(path))
+    seconds = time.monotonic() - start
+    assert seconds < 5, seconds
+    assert isinstance(outcome, str) == (kind == "alpha-of-each-cell"), outcome
+
+
+def test_an_avif_with_many_exif_items_opens_quickly(tmp_path):
+    """libavif joined, searched and copied the bytes of every Exif item, and
+    kept only the last. The file of 1.7 MB at the end took it 20 seconds and
+    more to open. A few items first, which must open as in Pillow."""
+
+    def exif(*cuts: int, zeros: int = 0, wrong: int = 0) -> tuple[bytes, ...]:
+        """An Exif item, cut into parts at ``cuts``. Its first four bytes say
+        where the TIFF header is, ``wrong`` bytes away."""
+        data = struct.pack(">I", zeros + 6 + wrong) + bytes(zeros) + _exif(1)
+        return tuple(data[a:b] for a, b in zip((0, *cuts), (*cuts, None)))
+
+    def avif(kinds) -> bytes:
+        items = list(enumerate(kinds, 2))
+        return _avif_of_items([*ONE, *items], [("cdsc", i, [1]) for i, _ in items])
+
+    good, far = exif(), exif(zeros=2_000)  # Pillow loads the first only.
+    pair = (exif(zeros=300)[0] + far[0],)  # The next item starts inside this one.
+    unloadable = (good[0][:16],)  # by Pillow, though libavif accepts it
+    path = tmp_path / "exif.avif"
+    for outcome, *kinds in (
+        ("same", good, far, far, exif(2, 11, 13), exif(2_012, zeros=2_000), good),
+        ("same", pair, far, pair, good),
+        ("same", unloadable, good),
+        ("both refuse", good, unloadable),
+        ("both refuse", good, exif(wrong=1), good),
+        ("both refuse", far, far, exif(zeros=2_000, wrong=-1), good),
+        ("both refuse", far, far, (far[0][:2_000],), good),
+    ):
+        path.write_bytes(avif(kinds))
+        assert _compare(str(path)) == outcome, kinds
+
+    path.write_bytes(avif([*[exif(zeros=1_000_000)] * 11_000, good]))
+    start = time.monotonic()
+    outcome = _ours(str(path))
+    seconds = time.monotonic() - start
+    assert seconds < 5, seconds
+    assert not isinstance(outcome, str), outcome
+
+
+def _avif_animation(in_chunks, chunks: int, frames: int, unknown: int = 0) -> bytes:
+    """An AVIF animation of 64x64 frames, all the same.
+
+    ``in_chunks`` are its ``stsc`` boxes, which say how many frames each chunk
+    holds: lists of (first chunk, frames in it and in those after it).
+    ``frames`` is the number of frames with a size, ``unknown`` the number of
+    settings of a kind no reader knows."""
+    frame, config = _av1("RGB")
+    settings = _box(
+        "av01",
+        struct.pack(">6xH16x2H50x", 1, 64, 64),
+        _box("free") * 20,  # so that the settings are the 21st property
+        config,
+    )
+
+    def table(kind: str, rows: list[bytes], *head: bytes) -> bytes:
+        return _box(kind, bytes(4), *head, struct.pack(">I", len(rows)), *rows)
+
+    def moov(start: int) -> bytes:
+        """The ``moov`` box, for a file whose data starts at ``start``."""
+        tables = [
+            table("stsd", [_box("none")] * unknown + [settings]),
+            table("stts", [struct.pack(">2I", frames, 1)]),
+            *(
+                table(
+                    "stsc",
+                    [struct.pack(">3I", first, count, 1) for first, count in box],
+                )
+                for box in in_chunks
+            ),
+            table("stsz", [struct.pack(">I", len(frame))] * frames, bytes(4)),
+            table("stco", [struct.pack(">I", start)] * chunks),
+        ]
+        media = _box(
+            "mdia",
+            _box("mdhd", bytes(12), struct.pack(">2I4x", 30, frames)),
+            _box("hdlr", bytes(8), b"pict", bytes(13)),
+            _box("minf", _box("stbl", *tables)),
+        )
+        shown = struct.pack(">12xI4xI52x2I", 1, frames, 64 << 16, 64 << 16)
+        return _box("moov", _box("trak", _box("tkhd", shown), media))
+
+    head = _box("ftyp", b"avis", bytes(4), b"avismsf1miaf")
+    return head + moov(len(head) + len(moov(0)) + 8) + _box("mdat", frame * 9)
+
+
+@pytest.mark.parametrize(
+    ("in_chunks", "chunks", "frames"),
+    [
+        ([[(1, 1)]], 3, 3),
+        ([[(1, 1), (3, 2), (4, 3)]], 5, 1 + 1 + 2 + 3 + 3),
+        ([[(1, 2), (9, 5)]], 3, 2 + 2 + 2),
+        ([[(1, 1), (2, 5), (3, 9)], [(1, 2), (3, 1)]], 4, 2 + 2 + 1 + 1),
+        ([[(1, 2), (2, 1)], []], 3, 2 + 1 + 1),
+    ],
+    ids=["one", "three", "one-past-the-end", "two-boxes", "empty-second-box"],
+)
+def test_an_avif_animation_has_the_frames_pillow_finds(
+    in_chunks, chunks, frames, tmp_path
+):
+    """It opens if there is a size for each frame, and is refused if one is
+    missing. So both count the frames of all chunks the same."""
+    path = tmp_path / "animation.avif"
+    path.write_bytes(_avif_animation(in_chunks, chunks, frames))
+    with Image.open(path) as picture:
+        assert picture.n_frames == frames
+    assert _compare(str(path)) == "same"
+    path.write_bytes(_avif_animation(in_chunks, chunks, frames - 1))
+    assert _compare(str(path)) == "both refuse"
+
+
+def test_an_avif_animation_with_many_chunks_opens_quickly(tmp_path):
+    """libavif read the ``stsc`` box from its end for each chunk. This file of
+    3.6 MB took it 20 seconds and more to open."""
+    chunks = 300_000
+    past_the_end = [(i, 1) for i in range(chunks + 1, chunks + 100_001)]
+    path = tmp_path / "chunks.avif"
+    path.write_bytes(_avif_animation([[(1, 1), *past_the_end]], chunks, chunks))
+    start = time.monotonic()
+    outcome = _ours(str(path))
+    seconds = time.monotonic() - start
+    assert seconds < 5, seconds
+    assert outcome.shape == (64, 64, 3)
+
+
+@linux_only
+@pytest.mark.parametrize("kind", ["items", "settings"])
+def test_an_avif_with_many_items_or_settings_fits_in_memory(kind, tmp_path):
+    """libavif made room for 16 properties for each item a file names, and for
+    each kind of settings in an animation. These files of 4 and 8 MB took it
+    1.2 GB and more, and now take a third of that or less."""
+    if kind == "items":
+        # 1,000,000 ids that only references name.
+        named = [("dimg", i, range(i * 62_500, (i + 1) * 62_500)) for i in range(2, 18)]
+        avif = _avif_of_items(ONE, named)
+    else:
+        avif = _avif_animation([[(1, 1)]], 1, 1, unknown=1_000_000)
+    path = tmp_path / "many.avif"
+    path.write_bytes(avif)
+    assert _decode_under_a_memory_limit(path) == "decoded (64, 64, 3)"
 
 
 def test_the_installed_wheel_carries_each_linked_librarys_licence():
