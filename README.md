@@ -226,9 +226,6 @@ Known limits, all on damaged files:
   allows, and more than 524,288 one-row strips under 43 pixels wide.
 - TIFF LZW is 1.4 to 2 times slower than libtiff's, depending on the
   picture. Deflate and PackBits are as fast or faster.
-- HEIC, HEIF and AVIF are checked against Pillow on x86-64 Linux only.
-  The C libraries pick their own SIMD code for each processor, and are
-  written to give the same pixels on each.
 
 ## Preparing pictures for a task
 
@@ -417,9 +414,13 @@ preprocessing. Two features add more:
 
 `.github/workflows/release.yml` builds the wheels, tests each on a clean
 machine, and publishes them to PyPI when a `v<version>` tag is pushed. The
-crate goes to crates.io with `cargo publish`. The
 version comes from `Cargo.toml`, and the tag must match it. Its header lists
 the GitHub and PyPI settings it needs.
+
+Publish the crate last, because a version on crates.io can never be
+replaced. Wait until the wheels are on PyPI, then run `cargo publish` in a
+fresh clone of the tag. Cargo gives no warning about local changes here: it
+cannot read a repository with SHA-256 commit ids.
 
 ## Licence
 
