@@ -876,6 +876,115 @@ def test_huffman_tables_stay_within_the_webp_memory_limit(
     assert result.stdout.startswith(outcome), result.stdout
 
 
+def _box(kind: bytes, *parts: bytes) -> bytes:
+    body = b"".join(parts)
+    return struct.pack(">I4s", 8 + len(body), kind) + body
+
+
+def _avif_grid(
+    cell: Image.Image,
+    count: int,
+    size: tuple[int, int] = (64, 64),
+    subsampling: str = "4:2:0",
+    one_decoder: bool = False,
+) -> bytes:
+    """An AVIF grid, 64 pixels wide: one column of cells that all show
+    ``cell``, whose AV1 frame the file holds once. libavif scales the frame to
+    ``size``, the size the file gives each cell. The last cell names an
+    operating point of its own, so libavif makes a decoder for each cell.
+    Without that it uses ``one_decoder`` for all."""
+    out = io.BytesIO()
+    cell.save(out, "AVIF", quality=60, speed=10, subsampling=subsampling)
+    avif = out.getvalue()
+    config, frame = (
+        avif[at : at + struct.unpack_from(">I", avif, at)[0]]
+        for at in (avif.index(b"av1C") - 4, avif.index(b"mdat") - 4)
+    )
+    height = size[1] * count
+    grid = struct.pack(">4B2H", 0, 0, count - 1, 0, 64, height)
+    cells = range(2, count + 2)
+    properties = _box(
+        b"ipco",
+        _box(b"ispe", struct.pack(">3I", 0, 64, height)),
+        _box(b"ispe", struct.pack(">3I", 0, *size)),
+        config,
+        _box(b"a1op", b"\1"),
+    )
+    # Which of those four each item has. 0x80 marks one a reader must know.
+    of_items = [b"\0\1\1\1"]
+    of_items += [struct.pack(">H3B", i, 2, 2, 0x83) for i in cells]
+    if not one_decoder:
+        of_items[-1] = struct.pack(">H4B", cells[-1], 3, 2, 0x83, 0x84)
+
+    def meta(at: int) -> bytes:
+        """The ``meta`` box, for a file whose ``mdat`` data starts at ``at``."""
+        places = [(1, at, len(grid))]
+        places += [(i, at + len(grid), len(frame) - 8) for i in cells]
+        kinds = [(1, b"grid"), *((i, b"av01") for i in cells)]
+        return _box(
+            b"meta",
+            bytes(4),
+            _box(b"hdlr", bytes(8), b"pict", bytes(13)),
+            _box(b"pitm", struct.pack(">IH", 0, 1)),
+            _box(
+                b"iloc",
+                struct.pack(">IHH", 0, 0x4400, count + 1),
+                *(struct.pack(">HHHII", i, 0, 1, *place) for i, *place in places),
+            ),
+            _box(
+                b"iinf",
+                struct.pack(">IH", 0, count + 1),
+                *(
+                    _box(b"infe", struct.pack(">IHH4sx", 2 << 24, i, 0, kind))
+                    for i, kind in kinds
+                ),
+            ),
+            _box(
+                b"iref",
+                bytes(4),
+                _box(b"dimg", struct.pack(f">HH{count}H", 1, count, *cells)),
+            ),
+            _box(
+                b"iprp",
+                properties,
+                _box(b"ipma", struct.pack(">II", 0, count + 1), *of_items),
+            ),
+        )
+
+    head = _box(b"ftyp", b"avif", bytes(4), b"avifmif1miaf")
+    start = len(head) + len(meta(0)) + 8
+    return head + meta(start) + _box(b"mdat", grid, frame[8:])
+
+
+@linux_only
+@pytest.mark.parametrize(
+    "frame, count, options, height",
+    [
+        # Each cell's decoder holds a frame of 4096x4096.
+        (Image.new("L", (4096, 4096)), 64, {}, 4096),
+        # One decoder holds one small frame, and each cell a scaled copy of it.
+        (
+            Image.new("RGB", (64, 64)),
+            32,
+            {"size": (32768, 512), "subsampling": "4:4:4", "one_decoder": True},
+            16384,
+        ),
+    ],
+    ids=["a-decoder-for-each-cell", "one-decoder-and-scaled-cells"],
+)
+def test_an_avif_grid_does_not_keep_every_cell_in_memory(
+    frame, count, options, height, tmp_path
+):
+    """All the cells together take more than the process may use. A small
+    file of the same kind has Pillow's pixels."""
+    photo = _photo(np.random.default_rng(3), random.Random(3), 64, 64)
+    small = _avif_grid(photo.convert("RGB"), 5, **options)
+    np.testing.assert_array_equal(libpixlstash.decode(small)[0], _pillow_rgb(small))
+    path = tmp_path / "grid.avif"
+    path.write_bytes(_avif_grid(frame, count, **options))
+    assert _decode_under_a_memory_limit(path) == f"decoded ({height}, 64, 3)"
+
+
 @pytest.fixture(scope="module")
 def large_pictures(tmp_path_factory):
     """108-megapixel pictures, under Pillow's bomb limit: 324 MB of RGB

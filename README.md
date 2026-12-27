@@ -112,7 +112,9 @@ use the C libraries Pillow's plugins use, at the same versions:
   holding AV1 is refused, as pillow-heif has no AV1 decoder.
 - **AVIF**: libavif 1.4.2 with dav1d 1.5.3 and libyuv, built as Pillow's
   wheels build them, called as Pillow's `_avif.c` calls them
-  (`native/avif_shim.c`, `src/avif.rs`). libheif also reads AVIF, but its
+  (`native/avif_shim.c`, `src/avif.rs`). `native/build.py` changes libavif so
+  that a grid's cells do not all stay in memory until the file is closed. One
+  cell can still be large. libheif also reads AVIF, but its
   colour conversion is not libyuv's: its pixels were up to 90 levels away
   from Pillow's. The orientation is the one Pillow writes into the EXIF from
   the file's rotation and mirror boxes.

@@ -253,6 +253,45 @@ def _patch_dav1d_for_msvc(dav1d: Path) -> None:
     )
 
 
+def _patch_libavif_grid_memory(avif: Path) -> None:
+    """Free a grid's cell once it is copied into the picture.
+
+    libavif keeps two things for each cell until the file is closed, and
+    nothing reads either of them after the copy:
+
+    - The cell's planes, when libavif had to make new ones, for example to
+      scale them to the size the file gives the cell. They are freed. The
+      planes of any other cell belong to its decoder, and only the pointers to
+      them are cleared.
+    - The last frame of the cell's decoder, when one decoder cannot decode all
+      the cells and each has its own. That decoder is replaced with an unused
+      one. A decoder that other cells or later frames use stays, with its frame.
+
+    The pixels stay the same. The cell being decoded is still in memory, and
+    one cell can be large.
+    """
+    copied = (
+        "            AVIF_CHECKRES(avifDecoderDataCopyTileToImage("
+        "decoder->data, info, dstImage, tile, tileIndex));\n"
+    )
+    _patch_once(
+        avif / "src" / "read.c",
+        copied,
+        copied
+        + """\
+            // libpixlstash: the cell is copied. Free its planes, if libavif made new ones for it.
+            avifImageFreePlanes(tile->image, AVIF_PLANES_ALL);
+            // A decoder that only this cell uses still holds the frame. Put an unused one in its place.
+            if (!decoder->data->codec && decoder->imageCount == 1) {
+                avifCodec * unused = NULL;
+                AVIF_CHECKRES(avifCodecCreateInternal(decoder->codecChoice, tile, &decoder->diag, &unused));
+                avifCodecDestroy(tile->codec);
+                tile->codec = unused;
+            }
+""",
+    )
+
+
 def _checkout(name: str, target: Path) -> Path:
     url, commit = CHECKOUTS[name]
     if target.exists():
@@ -408,6 +447,7 @@ def main() -> None:
     )
 
     avif = _checkout("libavif", sources / "libavif")
+    _patch_libavif_grid_memory(avif)
     dav1d = _checkout("dav1d", avif / "ext" / "dav1d")
     if sys.platform == "win32":
         _patch_dav1d_for_msvc(dav1d)
