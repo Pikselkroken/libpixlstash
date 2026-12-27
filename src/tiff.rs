@@ -27,9 +27,9 @@
 //! predictor, and the signed, 12-bit, 32-bit whole-number and CIELab layouts.
 //!
 //! Damaged files are refused where Pillow refuses them, with one exception:
-//! libtiff also refuses some broken directories (an entry pointing past the
-//! file, a strip count that disagrees with the size) that this reads, as long
-//! as the strips it needs are there.
+//! libtiff also refuses some broken directories (one cut short, a strip
+//! count that disagrees with the size) that this reads, as long as the strips
+//! it needs are there.
 //!
 //! Pillow takes the sizes in a file's tags on trust. Here the strips are
 //! checked against the file before the picture is allocated, codecs grow
@@ -154,6 +154,19 @@ impl<'a> Tags<'a> {
             .int(0, self.big)
             .map(Some)
             .ok_or_else(|| corrupt(format!("tag {tag} is not a whole number")))
+    }
+
+    /// The predictor or the fill order, as libtiff reads it: one 16-bit
+    /// number. It ignores a tag that holds several values, another kind of
+    /// value or a number out of range.
+    fn one(&self, tag: u16) -> Option<i64> {
+        let entry = self.get(tag).filter(|e| e.count() == 1)?;
+        let value = match entry.kind {
+            1 => i64::from(entry.value[0]),
+            13 => return None,
+            _ => entry.int(0, self.big)?,
+        };
+        (0..=0xFFFF).contains(&value).then_some(value)
     }
 }
 
@@ -575,14 +588,21 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     check_size(width, height)?;
 
     let layout = match kind {
+        // Pillow takes it for RGB even where its list of tags lacks the
+        // number of samples. libtiff's list is checked below.
+        Kind::YCbCr | Kind::Layout(Layout::Grey { bits: 8, .. })
+            if photo == 6 && codec == Some(Codec::Jpeg) && planar == 1 =>
+        {
+            samples = 3;
+            Layout::Rgb {
+                samples: 3,
+                wide: false,
+                premultiplied: false,
+            }
+        }
         Kind::Unsupported(what) => return Err(unsupported(format!("{what} TIFF"))),
         Kind::Fails(message) => return Err(corrupt(message)),
         Kind::Layout(layout) => layout,
-        Kind::YCbCr if codec == Some(Codec::Jpeg) && planar == 1 => Layout::Rgb {
-            samples: 3,
-            wide: false,
-            premultiplied: false,
-        },
         Kind::YCbCr => return Err(unsupported("YCbCr TIFF without JPEG compression")),
     };
     // libtiff has libjpeg turn YCbCr into RGB, and leaves RGB and grey as
@@ -671,7 +691,23 @@ pub fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     let (width, height) = match codec {
         None => read_raw(data, &tags, mapped_pixel, &mut canvas)?,
         Some(codec) => {
-            read_compressed(data, &tags, codec, jpeg, fill == 2, &mut canvas)?;
+            // libtiff reads the directory again, and can find tags there
+            // that Pillow's list lacks.
+            let (_, entries) = exif::tiff_ifd0_in_libtiff(data)
+                .map_err(|()| corrupt("a tag that libtiff needs points past the end"))?;
+            let stored = Tags { big, entries };
+            let differs = |tag| -> Result<bool, DecodeError> {
+                Ok(stored.scalar(tag)?.unwrap_or(1) != tags.scalar(tag)?.unwrap_or(1))
+            };
+            let samples_differ = match jpeg {
+                Some(JpegColour::Convert) => stored.scalar(SAMPLES_PER_PIXEL)? != Some(3),
+                _ => differs(SAMPLES_PER_PIXEL)?,
+            };
+            if differs(BITS_PER_SAMPLE)? || samples_differ || (samples > 1 && differs(PLANAR)?) {
+                return Err(corrupt("rows of another length than the tags say"));
+            }
+            let reversed = stored.one(FILL_ORDER) == Some(2) && jpeg.is_none();
+            read_compressed(data, &stored, codec, jpeg, reversed, &mut canvas)?;
             (width, height)
         }
     };
@@ -902,7 +938,7 @@ fn read_compressed(
 ) -> Result<(), DecodeError> {
     let (xsize, ysize) = (canvas.width, canvas.height);
     let layout = canvas.unpacker.layout;
-    let predictor = tags.scalar(PREDICTOR)?.unwrap_or(1);
+    let predictor = tags.one(PREDICTOR).unwrap_or(1);
     let sample_bytes = match layout {
         Layout::Rgb { wide: true, .. } | Layout::Cmyk { wide: true, .. } | Layout::Grey16 => 2,
         Layout::Float => 4,

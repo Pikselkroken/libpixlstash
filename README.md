@@ -212,9 +212,8 @@ Known limits, all on damaged files:
   (the pixel chunks' own) is refused here too.
 - Only the first frame of an animation is decoded. PixlStash reads
   animations through its video path.
-- libtiff refuses some broken TIFF directories, such as an entry that
-  points past the end of the file, that open here when the strips the
-  picture needs are whole. A random sweep finds about one in a thousand.
+- libtiff refuses some broken TIFF directories, such as one that is cut
+  short, that open here when the strips the picture needs are whole.
 - A TIFF whose strips or tiles declare more than four times the picture's
   data, and more than 256 MiB, is refused. Pillow reads such a file, for
   minutes, decoding data it then throws away: a 1 MB file can keep it busy

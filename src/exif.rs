@@ -267,6 +267,17 @@ pub(crate) fn tiff_byte_order(data: &[u8]) -> Result<bool, ()> {
 /// IFD0's entries, as Pillow's `ImageFileDirectory_v2.load` reads them, and
 /// whether the block is big-endian. `Err` where Pillow raises.
 pub(crate) fn tiff_ifd0(data: &[u8]) -> Result<(bool, Vec<Entry<'_>>), ()> {
+    read_ifd0(data, false)
+}
+
+/// The same as libtiff's `TIFFReadDirectory` reads them, for a compressed
+/// TIFF: an entry whose value lies past the end is left out, and the ones
+/// after it are kept. `Err` too where that entry is one libtiff needs.
+pub(crate) fn tiff_ifd0_in_libtiff(data: &[u8]) -> Result<(bool, Vec<Entry<'_>>), ()> {
+    read_ifd0(data, true)
+}
+
+fn read_ifd0(data: &[u8], libtiff: bool) -> Result<(bool, Vec<Entry<'_>>), ()> {
     let big = tiff_byte_order(data)?;
     let u16_at = |at: usize| -> Option<u16> {
         let b = data.get(at..at + 2)?;
@@ -307,10 +318,14 @@ pub(crate) fn tiff_ifd0(data: &[u8]) -> Result<(bool, Vec<Entry<'_>>), ()> {
         let (Some(tag), Some(kind), Some(n)) = (u16_at(at), u16_at(at + 2), u32_at(at + 4)) else {
             break;
         };
-        // The first entry stored for a tag wins.
+        // The first entry stored for a tag wins; for libtiff the first one,
+        // stored or not.
         let (word, bit) = (usize::from(tag) / 64, 1u64 << (tag % 64));
         if seen[word] & bit != 0 {
             continue;
+        }
+        if libtiff {
+            seen[word] |= bit;
         }
         let unit: u64 = match kind {
             1 | 2 | 6 | 7 => 1,
@@ -323,14 +338,30 @@ pub(crate) fn tiff_ifd0(data: &[u8]) -> Result<(bool, Vec<Entry<'_>>), ()> {
         let size = unit * u64::from(n);
         let value = if size > 4 {
             total += size;
-            if total > data.len() as u64 {
+            if !libtiff && total > data.len() as u64 {
                 continue;
             }
             let offset = u32_at(at + 8).unwrap_or(0) as usize;
-            // A short read raises, and ends the directory.
             match data.get(offset..offset + size as usize) {
                 Some(value) => value,
-                None => break,
+                // A short read raises, and ends the directory.
+                None if !libtiff => break,
+                // Of the strips' and the tiles' byte counts, the last counts.
+                None if tag == 279
+                    && (i + 1..usize::from(count))
+                        .any(|later| u16_at(ifd + 2 + 12 * later) == Some(325)) =>
+                {
+                    continue;
+                }
+                // The samples' size, count, range, format and planes, and
+                // the strips' and tiles' sizes and places: libtiff refuses
+                // the picture.
+                None if matches!(tag, 258 | 277..=281 | 284 | 322..=325)
+                    || matches!(tag, 338..=341 | 32996..=32998) =>
+                {
+                    return Err(());
+                }
+                None => continue,
             }
         } else {
             &data[at + 8..at + 8 + size as usize]

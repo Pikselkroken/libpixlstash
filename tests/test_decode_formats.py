@@ -421,7 +421,7 @@ def test_random_bmps_decode_to_pillows_bytes(seed):
 
 # TIFF ---------------------------------------------------------------------
 
-_TIFF_TYPES = {1: "B", 3: "H", 4: "I", 6: "b", 16: "Q"}
+_TIFF_TYPES = {1: "B", 3: "H", 4: "I", 6: "b", 13: "I", 16: "Q"}
 
 
 def _packbits(data: bytes) -> bytes:
@@ -761,6 +761,114 @@ def test_a_strip_without_a_byte_count_runs_to_the_end_of_the_file():
     )
     assert without != data
     assert _assert_same(without, "byte count 0") == "same"
+
+
+def _unreadable(data: bytes, tag: int, kind: int, count: int) -> bytes:
+    """The TIFF with that tag's value past the end of the file."""
+    order = "<" if data.startswith(b"II") else ">"
+    entry = struct.pack(order + "HH", tag, kind)
+    assert data.count(entry) == 1
+    at = data.index(entry) + len(entry)
+    return data[:at] + struct.pack(order + "II", count, 10**6) + data[at + 8 :]
+
+
+@pytest.mark.parametrize(
+    ("mode", "compression", "tag", "kind"),
+    [
+        ("RGB", "tiff_lzw", 282, 5),
+        ("RGB", "tiff_adobe_deflate", 282, 5),
+        ("RGB", "jpeg", 282, 5),
+        # Pillow's list then lacks the number of samples.
+        ("YCbCr", "jpeg", 270, 2),
+        # libtiff does not reverse the bits of JPEG data.
+        ("L", "jpeg", 263, 3),
+    ],
+)
+def test_an_unreadable_tag_hides_no_later_tag_of_a_compressed_tiff(
+    mode, compression, tag, kind
+):
+    """Pillow drops every tag after one it cannot read. libtiff reads the
+    directory again and drops that one only, so it still finds the predictor
+    or the JPEG tables."""
+    out = io.BytesIO()
+    info = {317: 2, 270: "text"} | ({263: 1, 266: 2} if tag == 263 else {})
+    _noise(random.Random(1), 40, 30).convert(mode).save(
+        out, "TIFF", compression=compression, dpi=(72, 72), tiffinfo=info
+    )
+    data = _unreadable(out.getvalue(), tag, kind, 9)
+    assert _assert_same(data, compression) == "same"
+
+
+@pytest.mark.parametrize(
+    ("tag", "samples", "more", "outcome", "big"),
+    [
+        *(
+            (*row, big)
+            for big in (False, True)
+            for row in [
+                (282, 3, {}, "same"),
+                (282, 3, {322: (4, [16]), 323: (4, [16])}, "same"),
+                (270, 1, {}, "same"),
+                (263, 1, {266: (3, [2])}, "same"),
+                # Pillow's list then has one sample a pixel, or no planes.
+                (270, 2, {}, "refused"),
+                (282, 3, {284: (3, [2])}, "refused"),
+                # libtiff needs these, and the ones below.
+                (258, 1, {317: (3, [1])}, "refused"),
+                (277, 1, {}, "refused"),
+            ]
+        ),
+        *(
+            (tag, 3, {}, "refused", False)
+            for tag in (*range(278, 282), 284, *range(322, 326), *range(338, 342))
+        ),
+        *((tag, 3, {}, "refused", False) for tag in (32996, 32997, 32998)),
+        # The tiles have byte counts of their own.
+        (279, 3, {322: (4, [16]), 323: (4, [16])}, "same", False),
+    ],
+)
+def test_a_compressed_tiff_with_an_unreadable_tag_opens_as_in_pillow(
+    tag, samples, more, outcome, big
+):
+    """The picture is stored as differences along its rows, so it opens with
+    other pixels where the predictor is missed."""
+    pixels = np.random.default_rng(tag).integers(0, 256, (16, 16, samples), np.uint8)
+    strip = zlib.compress(np.diff(pixels, axis=1, prepend=np.uint8(0)).tobytes())
+    if 266 in more:
+        strip = bytes(int(f"{byte:08b}"[::-1], 2) for byte in strip)
+    tags = {
+        256: (4, [16]),
+        257: (4, [16]),
+        258: (3, [8] * samples),
+        259: (3, [8]),
+        262: (3, [2 if samples == 3 else 1]),
+        277: (3, [samples]),
+        317: (3, [2]),
+    }
+    tags |= more | {tag: (3, [1, 1, 1])}
+    data = _tiff([strip], tags, big=big, tiled=322 in more)
+    # Pillow reads on after a value larger than the whole file.
+    data = _unreadable(data, tag, 3, 10**6 if tag == 258 else 3)
+    assert _assert_same(data, f"{tag} past the end") == outcome
+
+
+@pytest.mark.parametrize(
+    ("tag", "kind", "values"),
+    [
+        (317, 1, [2]),
+        (317, 1, [2] * 40),
+        (317, 3, [2, 2]),
+        (317, 4, [0x10002]),
+        (317, 13, [2]),
+        (266, 3, [2, 2]),
+    ],
+)
+def test_libtiff_ignores_a_predictor_or_fill_order_but_one_short_number(
+    tag, kind, values
+):
+    strip = zlib.compress(_noise(random.Random(2), 16, 16).tobytes())
+    data = _rgb_strip_tiff(strip, 16, 16, 8, **{str(tag): (kind, values)})
+    assert _assert_same(data, f"{tag} {kind} {values}") == "same"
 
 
 @pytest.mark.parametrize("orientation", range(1, 9))
