@@ -72,12 +72,14 @@ irot_imir_to_exif_orientation(const avifImage *image) {
  * AvifDecoder_new and _decoder_get_info: parse the container. `data` must
  * stay alive and unchanged until pxs_avif_close. Returns 0, or an
  * avifResult with a message in `err`. On success `*out` must be closed.
+ * pxs_avif_decode refuses an AV1 frame of more than `max_pixels`.
  */
 int
 pxs_avif_open(
     const uint8_t *data,
     size_t len,
     int threads,
+    uint32_t max_pixels,
     void **out,
     pxs_avif_info *info,
     char *err,
@@ -107,6 +109,14 @@ pxs_avif_open(
         avifDecoderDestroy(decoder);
         return result;
     }
+    /*
+     * Not in Pillow, which leaves libavif's limit of 16384 * 16384. dav1d
+     * holds the size in each AV1 frame's header to this before it allocates
+     * the planes. Set after the parse, which holds the size of every item in
+     * the file to the same field, used or not; the caller checks the
+     * picture's own.
+     */
+    decoder->imageSizeLimit = max_pixels;
 
     avifImage *image = decoder->image;
     info->width = image->width;

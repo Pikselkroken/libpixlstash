@@ -15,7 +15,7 @@ use std::ptr;
 
 use crate::decode::{DecodeError, extend_rgb, large_decode, with_capacity};
 use crate::exif::{Metadata, exif_orientation_equals};
-use crate::image::{Image, check_size};
+use crate::image::{Image, MAX_PIXELS, check_size};
 
 /// `pxs_avif_info` in the shim.
 #[repr(C)]
@@ -35,6 +35,7 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
         threads: c_int,
+        max_pixels: u32,
         out: *mut *mut c_void,
         info: *mut Info,
         err: *mut c_char,
@@ -96,8 +97,9 @@ impl Drop for Decoder {
 ///
 /// [`DecodeError::Image`] for a picture over Pillow's pixel limit,
 /// [`DecodeError::OutOfMemory`] when libavif or this module cannot allocate,
-/// and [`DecodeError::Corrupt`] for anything libavif refuses, and for EXIF
-/// Pillow's plugin cannot load, which makes it refuse the file.
+/// and [`DecodeError::Corrupt`] for anything libavif refuses, which includes
+/// an AV1 frame over that limit, and for EXIF Pillow's plugin cannot load,
+/// which makes it refuse the file.
 pub(crate) fn decode(data: &[u8]) -> Result<(Image, u16), DecodeError> {
     let mut err = [0 as c_char; 256];
     let mut info = Info {
@@ -120,6 +122,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<(Image, u16), DecodeError> {
             data.as_ptr(),
             data.len(),
             1,
+            MAX_PIXELS as u32,
             &mut handle,
             &mut info,
             err.as_mut_ptr(),

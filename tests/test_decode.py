@@ -12,6 +12,7 @@ lossless, with and without alpha. The orientation cases put random, often
 broken, EXIF blocks and XMP in each of the places Pillow reads them from.
 """
 
+import base64
 import io
 import os
 import random
@@ -832,6 +833,39 @@ def test_a_small_webp_decodes_with_little_memory_left(tmp_path, lossless):
     )
     assert result.returncode == 0, (result.returncode, result.stderr[-2000:])
     assert result.stdout.startswith("decoded (7, 10, 3)"), result.stdout
+
+
+# `Image.new("L", (16384, 10923)).save(..., "AVIF", quality=0, speed=10)` by
+# Pillow 13.0.0, compressed: writing it here would take 2 GB. Its 178,962,432
+# pixels are just over the limit.
+_AVIF_OVER_THE_PIXEL_LIMIT = zlib.decompress(
+    base64.b64decode(
+        "eNpjYGCQSSupLEgsy0xjAAIQnZuZZpibmQjiv8xNLUlkgADFjJScIiiboSAzuYQBDfAVZJbkglmM"
+        "QCyXmZOfDOK4gPiMEFFGXgYG9slAtkZmZl4aXK0UkJPKBOUllhkYOufn5IPtysgsKCoA0p6ZBcn5"
+        "QFoks7ggFWKdAxBrrYbYW5EJ1swBJHgSywydG+VlQALCyfk5RXnJORVAc3kZ2BqAQuKZBbkwHwGd"
+        "xcLI1MwCdNPs3JTEEiEGLm757/X/V61cxiTF62DUyC/Z/Ne1/H+3PQODyflTOt7rE20q9nee0270"
+        "0N6leqyAW8m+1nP6JPebIrfCNXlC88TzNZJCg6wPPJNnfvn8WkzYkYZRXaO6RnWN6hp+urzJ0PU6"
+        "03BnFdObqbJB2/lZZGYo3llx7tfcbZMP6YwaNpwMo6ZZAP9ffLk="
+    )
+)
+
+
+@linux_only
+def test_an_avif_frame_over_the_pixel_limit_is_refused_whatever_its_header_says(
+    tmp_path,
+):
+    """The size limit counts for the AV1 frame too, not only for the size the
+    file's header gives. The process has room to decode the frame, so it is
+    refused for its size and not for want of memory."""
+    data = bytearray(_AVIF_OVER_THE_PIXEL_LIMIT)
+    size = data.index(b"ispe") + 8
+    assert struct.unpack_from(">II", data, size) == (16384, 10923)
+    struct.pack_into(">II", data, size, 64, 64)
+    path = tmp_path / "frame.avif"
+    path.write_bytes(data)
+    assert _decode_under_a_memory_limit(path).startswith(
+        "ValueError the picture does not decode: Failed to decode frame 0"
+    )
 
 
 @linux_only

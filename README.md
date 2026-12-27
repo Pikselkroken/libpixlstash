@@ -171,6 +171,9 @@ Memory is bounded where a small file could ask for much of it:
 - A memory check can still race below 256 MiB: two smaller decodes can
   pass their checks together. A shared byte budget would close that; it
   is not built.
+- Each AV1 frame in an AVIF is held to the same 178,956,970 pixels as the
+  picture, before its planes are allocated. Pillow leaves libavif's own
+  limit, 268,435,456.
 - A panic in the crate is a bug. Every function and method of the module
   turns it into `libpixlstash.InternalError`, a `RuntimeError`, so
   `except Exception` catches it and a caller can tell it from a model's
