@@ -703,11 +703,16 @@ fn row_count(width: usize, height: usize, interlaced: bool) -> usize {
 pub const WEBP_TABLE_BYTES: usize = 160 << 20;
 
 fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
+    let first = match data.get(12..16) {
+        Some(b"VP8X") => Some(first_picture(data)?),
+        _ => None,
+    };
+    let copied = first.as_ref().map_or(0, Vec::len);
+    let data = first.as_deref().unwrap_or(data);
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(corrupt)?;
     let (width, height) = decoder.dimensions();
     let (width, height) = (width as usize, height as usize);
     check_size(width, height)?;
-    check_vp8_frame_sizes(data, width, height)?;
     let size = decoder
         .output_buffer_size()
         .ok_or_else(|| corrupt("the picture is too large"))?;
@@ -719,7 +724,7 @@ fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
     // The lossy decoder also copies the file's partitions, once.
     let working =
         working_memory(width, height, if lossy { 4 } else { 8 }).saturating_add(data.len());
-    let _large = large_decode(size.saturating_add(working));
+    let _large = large_decode(size.saturating_add(working).saturating_add(copied));
     let mut buffer = zeroed(size)?;
     ensure_free(working, "the WebP decoder's working memory")?;
     // `image-webp` counts what it allocates and fails cleanly past a limit.
@@ -749,66 +754,167 @@ fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
     }
 }
 
-/// Refuse a VP8 frame whose own header gives another size than the picture,
-/// or the animation frame, it sits in. The VP8 decoder sizes its planes from
-/// that header and compares the sizes only after decoding, so a file of a
-/// few hundred bytes could make it allocate 400 MB. libwebp refuses these
-/// files, and so does Pillow.
-fn check_vp8_frame_sizes(data: &[u8], width: usize, height: usize) -> Result<(), DecodeError> {
-    for (kind, body) in riff_chunks(data.get(12..).unwrap_or_default()) {
+/// The first picture of an extended (`VP8X`) WebP, in a container that
+/// `image-webp` reads as libwebp, and so Pillow, reads the file's own.
+/// libwebp:
+///
+/// - takes an animation frame's size from the frame itself, not from its
+///   `ANMF` chunk, and never blends the first frame, so transparent pixels
+///   keep their colour;
+/// - opens a file whose flags name an `EXIF`, `XMP ` or `ALPH` chunk that is
+///   not there, or whose `ANIM` chunk is longer than it needs;
+/// - takes whether a still lossless picture has alpha from the picture's own
+///   header, whatever the flags say;
+/// - passes over an animation frame without a picture, and over every frame
+///   of a picture whose flags do not name an animation;
+/// - counts a chunk's pad byte in the least size of an `ANIM` (6) or `ANMF`
+///   (16) chunk, so one byte fewer passes;
+/// - refuses a file with a `VP8X` chunk that is not ten bytes long, a chunk
+///   that is out of place or runs past the end, or a frame that does not fit
+///   the canvas (a still picture must fill it).
+///
+/// The VP8 decoder sizes its planes from the frame's header and compares
+/// sizes only after decoding. The check here keeps a file of a few hundred
+/// bytes from making it allocate 400 MB.
+fn first_picture(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let damaged = || corrupt("a WebP chunk is damaged or out of place");
+    let int24 = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], 0]);
+    let stored = |body: &[u8]| 8 + body.len().next_multiple_of(2);
+    let push = |out: &mut Vec<u8>, kind: &[u8], body: &[u8]| {
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        out.resize(out.len().next_multiple_of(2), 0);
+    };
+
+    let end = (u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize).saturating_add(8);
+    let mut whole = end <= data.len();
+    let animated = data.get(20).is_some_and(|flags| flags & 0x02 != 0);
+    let body = data.get(12..end.min(data.len())).unwrap_or_default();
+    let mut chunks = riff_chunks(body, animated);
+    let header = match chunks.next() {
+        Some((_, body, _)) if body.len() == 10 && body[0] & !0x3E == 0 => body,
+        _ => return Err(damaged()),
+    };
+    let (across, down) = (int24(header, 4) + 1, int24(header, 7) + 1);
+
+    let mut out = Vec::new();
+    let (mut anim, mut frame, mut alpha) = (false, None, None);
+    for (kind, body, fits) in chunks {
+        whole &= fits;
+        // A picture comes right after its `ANMF` header, or its `ALPH`.
+        let (in_frame, with_alpha): (Option<&[u8]>, Option<&[u8]>) = (frame.take(), alpha.take());
+        if with_alpha.is_some() && kind != b"VP8 " {
+            return Err(damaged());
+        }
         match kind {
-            b"VP8 " => check_vp8_frame(body, width, height)?,
-            b"ANMF" if body.len() >= 16 => {
-                let side = |at: usize| {
-                    1 + usize::from(body[at])
-                        + (usize::from(body[at + 1]) << 8)
-                        + (usize::from(body[at + 2]) << 16)
+            b"ANIM" if body.len() >= 5 => anim = true,
+            b"ANMF" if anim && body.len() >= 15 => frame = animated.then_some(body),
+            // libwebp passes over it after a picture said to have no alpha.
+            b"ALPH" if !animated && header[0] & 0x10 == 0 && !out.is_empty() => {}
+            b"ALPH" => (frame, alpha) = (in_frame, Some(body)),
+            b"VP8 " | b"VP8L" => {
+                let (width, height) = frame_size(kind, body).ok_or_else(damaged)?;
+                let size = 16 + with_alpha.map_or(0, stored) + stored(body);
+                let (fills, placed) = match in_frame {
+                    Some(head) => (
+                        2 * int24(head, 0) + width <= across && 2 * int24(head, 3) + height <= down,
+                        size <= head.len().next_multiple_of(2),
+                    ),
+                    None => (
+                        (width, height) == (across, down),
+                        !animated && !anim && out.is_empty(),
+                    ),
                 };
-                let (frame_width, frame_height) = (side(6), side(9));
-                for (kind, frame) in riff_chunks(&body[16..]) {
-                    if kind == b"VP8 " {
-                        check_vp8_frame(frame, frame_width, frame_height)?;
-                    }
+                if !fills {
+                    return Err(corrupt(format!(
+                        "a VP8 frame of {width}x{height} in a {across}x{down} picture"
+                    )));
                 }
+                if !placed {
+                    return Err(damaged());
+                }
+                if !out.is_empty() {
+                    continue;
+                }
+                // All of it is in the file, but for a last chunk's pad byte.
+                out = with_capacity(data.len() + 1)?;
+                out.extend_from_slice(&data[..12]);
+                push(&mut out, b"VP8X", header);
+                // Only the flags for animation and alpha, and alpha only
+                // where it is. A still lossless picture's own header says so.
+                out[20] &= if animated || with_alpha.is_some() {
+                    0x12
+                } else {
+                    0x02
+                };
+                if !animated && kind == b"VP8L" {
+                    out[20] |= body[4] & 0x10; // `frame_size` read this byte.
+                }
+                if let Some(head) = in_frame {
+                    // Its colour and loop count do not change the first frame.
+                    push(&mut out, b"ANIM", &[0; 6]);
+                    out.extend_from_slice(b"ANMF");
+                    out.extend_from_slice(&(size as u32).to_le_bytes());
+                    out.extend_from_slice(&head[..6]);
+                    out.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+                    out.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+                    out.extend_from_slice(&head[12..15]);
+                    out.push(0x02); // Not blended.
+                }
+                if let Some(alpha) = with_alpha {
+                    push(&mut out, b"ALPH", alpha);
+                }
+                push(&mut out, kind, body);
             }
+            b"ANIM" | b"ANMF" | b"VP8X" => return Err(damaged()),
             _ => {}
         }
     }
-    Ok(())
+    if !whole || frame.is_some() || alpha.is_some() || out.is_empty() {
+        return Err(damaged());
+    }
+    let size = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    Ok(out)
 }
 
-/// See [`check_vp8_frame_sizes`]. A frame too short to say its size, or not
-/// a key frame, is left to the decoder, which refuses it.
-fn check_vp8_frame(body: &[u8], width: usize, height: usize) -> Result<(), DecodeError> {
-    let (Some(tag), Some(sizes)) = (body.first(), body.get(6..10)) else {
-        return Ok(());
+/// The size in the header of a `VP8 ` or `VP8L` chunk. `None` for another
+/// kind of chunk, a wrong signature, a VP8 frame that is not a key frame and
+/// a size of zero. The decoder checks the rest of the header.
+fn frame_size(kind: &[u8], body: &[u8]) -> Option<(u32, u32)> {
+    let (width, height) = match (kind, body) {
+        (b"VP8 ", [tag, _, _, 0x9D, 0x01, 0x2A, w0, w1, h0, h1, ..]) if tag & 1 == 0 => (
+            u32::from_le_bytes([*w0, *w1 & 0x3F, 0, 0]),
+            u32::from_le_bytes([*h0, *h1 & 0x3F, 0, 0]),
+        ),
+        (b"VP8L", [0x2F, a, b, c, d, ..]) => {
+            let bits = u32::from_le_bytes([*a, *b, *c, *d]);
+            ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        }
+        _ => return None,
     };
-    if tag & 1 != 0 || body[3..6] != [0x9D, 0x01, 0x2A] {
-        return Ok(());
-    }
-    let frame_width = usize::from(u16::from_le_bytes([sizes[0], sizes[1]]) & 0x3FFF);
-    let frame_height = usize::from(u16::from_le_bytes([sizes[2], sizes[3]]) & 0x3FFF);
-    if (frame_width, frame_height) == (width, height) {
-        Ok(())
-    } else {
-        Err(corrupt(format!(
-            "a VP8 frame of {frame_width}x{frame_height} in a {width}x{height} picture or frame"
-        )))
-    }
+    (width > 0 && height > 0).then_some((width, height))
 }
 
-/// The chunks of a RIFF body, as (kind, data). A chunk that says it runs
-/// past the end of the file is the last, with the bytes that are there:
-/// `image-webp` reads such a chunk too, so it must be checked.
-fn riff_chunks(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+/// The chunks of a RIFF body, as (kind, data, whole). A chunk that says it
+/// runs past the end is the last. It has the bytes that are there and is not
+/// `whole`. With `frames`, the chunks inside an `ANMF` chunk come after it.
+fn riff_chunks(mut data: &[u8], frames: bool) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
     std::iter::from_fn(move || {
         let kind = data.get(..4)?;
         let len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
         let end = 8usize.saturating_add(len);
         let body = &data[8..end.min(data.len())];
         let next = end.saturating_add(len & 1);
+        let whole = next <= data.len();
+        let next = if frames && kind == b"ANMF" {
+            8 + 16
+        } else {
+            next
+        };
         data = data.get(next..).unwrap_or_default();
-        Some((kind, body))
+        Some((kind, body, whole))
     })
 }
 
@@ -877,9 +983,21 @@ mod tests {
         data.extend(b"VP8 ");
         data.extend(0x7FFF_FFF0u32.to_le_bytes());
         data.extend(b"frame");
-        let chunks: Vec<_> = riff_chunks(&data).collect();
+        let chunks: Vec<_> = riff_chunks(&data, true).collect();
         assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[1], (&b"VP8 "[..], &b"frame"[..]));
+        assert_eq!(chunks[1], (&b"VP8 "[..], &b"frame"[..], false));
+    }
+
+    #[test]
+    fn a_still_lossless_webp_says_itself_whether_it_is_transparent() {
+        for (flag, said) in [(0, 0), (0, 0x10), (0x10, 0), (0x10, 0x10)] {
+            let mut file = b"RIFF\x24\0\0\0WEBPVP8X\x0A\0\0\0".to_vec();
+            file.extend([flag, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            file.extend(b"VP8L\x05\0\0\0\x2F\0\0\0");
+            file.extend([said, 0]);
+            let flags = first_picture(&file).unwrap()[20];
+            assert_eq!(flags, said, "the container's flag is {flag:#x}");
+        }
     }
 
     #[test]

@@ -154,7 +154,8 @@ Memory is bounded where a small file could ask for much of it:
   for each component of a baseline JPEG whose components come in separate
   scans, four for lossy WebP without alpha, and eight for WebP with alpha,
   lossless or animated. A WebP also counts one copy of the file, which the
-  lossy decoder makes. That is a check, not a guarantee: memory another
+  lossy decoder makes. A file in the extended layout is copied once more
+  before decoding. That is a check, not a guarantee: memory another
   thread takes in between can still stop the process. A decode that needs
   more than 256 MiB waits for any other such decode, so two large pictures
   do not pass the check together and then both allocate.
@@ -163,11 +164,11 @@ Memory is bounded where a small file could ask for much of it:
   reserved. On Linux and macOS without a limit, reserving rarely fails, and
   the system stops a process that runs out instead. A container's memory
   limit works that way too. Pillow behaves the same.
-- A VP8 frame whose own header gives another size than its picture, or its
-  animation frame, is refused before it is decoded, as libwebp refuses it.
-  The VP8 decoder would size its planes from that header. A chunk that
-  says it runs past the end of the file is checked too, since the decoder
-  reads it.
+- A VP8 frame whose own header gives another size than its picture is
+  refused before it is decoded, as libwebp refuses it. The VP8 decoder
+  would size its planes from that header. An animation frame has the size
+  its own header gives, as in libwebp, and is refused if it does not fit
+  the canvas.
 - A memory check can still race below 256 MiB: two smaller decodes can
   pass their checks together. A shared byte budget would close that; it
   is not built.

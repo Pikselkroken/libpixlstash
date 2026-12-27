@@ -20,6 +20,7 @@ import subprocess
 import sys
 import warnings
 import zlib
+from types import SimpleNamespace
 
 import libpixlstash
 import numpy as np
@@ -771,6 +772,158 @@ def test_a_vp8_frame_larger_than_its_picture_is_refused_as_pillow_refuses_it(
     with pytest.raises((ValueError, OSError)):
         _pillow_rgb(data)
     with pytest.raises(ValueError, match="VP8 frame of 16383x16383"):
+        libpixlstash.decode(data)
+
+
+def _webp_picture_chunks(mode: str, **options) -> bytes:
+    """The ``ALPH``, ``VP8 `` or ``VP8L`` chunks Pillow writes for a 64x48
+    picture. With alpha, its left half is transparent and has a colour."""
+    pixels = np.random.default_rng(3).integers(0, 256, (48, 64, 4), dtype=np.uint8)
+    pixels[:, :32, 3] = 0
+    out = io.BytesIO()
+    Image.fromarray(pixels).convert(mode).save(out, "WEBP", exact=True, **options)
+    data, at, kept = out.getvalue(), 12, b""
+    while at < len(data):
+        size = struct.unpack_from("<I", data, at + 4)[0]
+        end = at + 8 + size + (size & 1)
+        if data[at : at + 4] in (b"ALPH", b"VP8 ", b"VP8L"):
+            kept += data[at:end]
+        at = end
+    return kept
+
+
+def _extended_webp(flags: int, *chunks: bytes, spare=b"") -> bytes:
+    """A WebP with a 64x48 canvas, these ``VP8X`` flags and these chunks."""
+    size = (63).to_bytes(3, "little") + (47).to_bytes(3, "little")
+    body = b"WEBP" + _riff_chunk(b"VP8X", bytes([flags, 0, 0, 0]) + size + spare)
+    body += b"".join(chunks)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def _webp_frame(picture: bytes, width=64, *, x=0) -> bytes:
+    """An animation frame that says it is ``width`` wide and is blended."""
+    numbers = [x // 2, 0, width - 1, 47, 100]
+    head = b"".join(n.to_bytes(3, "little") for n in numbers) + bytes(1)
+    return _riff_chunk(b"ANMF", head + picture)
+
+
+_ANIM = _riff_chunk(b"ANIM", bytes(6))
+_SHORT_ANIM = _riff_chunk(b"ANIM", bytes(5))
+
+
+@pytest.fixture(scope="module")
+def webp() -> SimpleNamespace:
+    """The pictures for the rows below. They are not made at import: the first
+    save loads Pillow's AVIF plugin, and that would put it before pillow-heif."""
+    alph_vp8 = _webp_picture_chunks("RGBA")
+    return SimpleNamespace(
+        vp8=_webp_picture_chunks("RGB"),
+        vp8l=_webp_picture_chunks("RGBA", lossless=True),
+        alph_vp8=alph_vp8,
+        alph=alph_vp8[: alph_vp8.index(b"VP8 ")],
+    )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(build, id=name)
+        for name, build in {
+            "blended-lossy": lambda webp: _extended_webp(
+                0x12, _ANIM, _webp_frame(webp.alph_vp8), _webp_frame(webp.vp8)
+            ),
+            "blended-lossless": lambda webp: _extended_webp(
+                0x12, _ANIM, _webp_frame(webp.vp8l)
+            ),
+            "frame-said-wider": lambda webp: _extended_webp(
+                0x02, _ANIM, _webp_frame(webp.vp8, 68)
+            ),
+            "frame-said-narrower": lambda webp: _extended_webp(
+                0x12, _ANIM, _webp_frame(webp.alph_vp8, 60)
+            ),
+            "later-frame-said-narrower": lambda webp: _extended_webp(
+                0x12, _ANIM, _webp_frame(webp.vp8l, 60), _webp_frame(webp.vp8, 60)
+            ),
+            "first-frame-without-a-picture": lambda webp: _extended_webp(
+                0x02, _ANIM, _webp_frame(b""), _webp_frame(webp.vp8)
+            ),
+            "long-anim": lambda webp: _extended_webp(
+                0x02, _riff_chunk(b"ANIM", bytes(8)), _webp_frame(webp.vp8)
+            ),
+            "animation-without-its-exif": lambda webp: _extended_webp(
+                0x0A, _ANIM, _webp_frame(webp.vp8)
+            ),
+            "still-without-its-exif": lambda webp: _extended_webp(0x08, webp.vp8),
+            "still-without-its-xmp": lambda webp: _extended_webp(0x14, webp.alph_vp8),
+            "still-without-its-alpha": lambda webp: _extended_webp(0x10, webp.vp8),
+            "unflagged-alpha-after-the-picture": lambda webp: _extended_webp(
+                0x00, webp.vp8, webp.alph
+            ),
+            "still-before-a-short-anim": lambda webp: _extended_webp(
+                0x00, webp.vp8l, _SHORT_ANIM
+            ),
+            "still-before-a-frame": lambda webp: _extended_webp(
+                0x00, webp.vp8l, _ANIM, _webp_frame(webp.vp8, x=4)
+            ),
+            "short-anim-and-a-short-frame": lambda webp: _extended_webp(
+                0x02,
+                _SHORT_ANIM,
+                _riff_chunk(b"ANMF", bytes(15)),
+                _webp_frame(webp.vp8),
+            ),
+        }.items()
+    ],
+)
+def test_a_webp_container_that_libwebp_opens_decodes_as_pillow_does(build, webp):
+    data = build(webp)
+    np.testing.assert_array_equal(libpixlstash.decode(data)[0], _pillow_rgb(data))
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(build, id=name)
+        for name, build in {
+            "no-anim": lambda webp: _extended_webp(0x02, _webp_frame(webp.vp8)),
+            "anim-after-the-frame": lambda webp: _extended_webp(
+                0x02, _webp_frame(webp.vp8), _ANIM
+            ),
+            "later-frame-past-the-canvas": lambda webp: _extended_webp(
+                0x02, _ANIM, _webp_frame(webp.vp8), _webp_frame(webp.vp8, 60, x=4)
+            ),
+            "no-picture": lambda webp: _extended_webp(0x00),
+            "last-frame-without-a-picture": lambda webp: _extended_webp(
+                0x02, _ANIM, _webp_frame(webp.vp8), _webp_frame(b"")
+            ),
+            "frame-cut-short": lambda webp: _extended_webp(
+                0x02, _ANIM, _webp_frame(webp.vp8[:-2])
+            ),
+            "picture-past-its-frame": lambda webp: _extended_webp(
+                0x02, _ANIM, b"ANMF\x10\0\0\0" + _webp_frame(webp.vp8)[8:]
+            ),
+            "file-cut-short": lambda webp: _extended_webp(
+                0x02, _ANIM, _webp_frame(webp.vp8), _webp_frame(webp.vp8)
+            )[:-2],
+            "alpha-after-the-picture": lambda webp: _extended_webp(
+                0x10, webp.vp8, webp.alph
+            ),
+            "two-pictures": lambda webp: _extended_webp(0x00, webp.vp8, webp.vp8),
+            "picture-beside-the-frames": lambda webp: _extended_webp(
+                0x02, _ANIM, _webp_frame(webp.vp8), webp.vp8
+            ),
+            "unknown-flag": lambda webp: _extended_webp(0x01, webp.vp8),
+            "long-vp8x": lambda webp: _extended_webp(0x00, webp.vp8, spare=bytes(2)),
+            "chunk-between-alpha-and-picture": lambda webp: _extended_webp(
+                0x10, webp.alph, _riff_chunk(b"JUNK", b""), webp.vp8
+            ),
+        }.items()
+    ],
+)
+def test_a_webp_container_that_libwebp_refuses_is_refused(build, webp):
+    data = build(webp)
+    with pytest.raises((ValueError, OSError)):
+        _pillow_rgb(data)
+    with pytest.raises(ValueError):
         libpixlstash.decode(data)
 
 
