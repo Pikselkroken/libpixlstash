@@ -43,6 +43,7 @@ use crate::decode::{
 };
 use crate::exif::{self, Entry};
 use crate::image::check_size;
+use crate::jpeg_tables::Tables;
 use crate::{Image, orient};
 
 const WIDTH: u16 = 256;
@@ -931,9 +932,9 @@ fn read_compressed(
         }
         _ => return Err(corrupt(format!("bad predictor value {predictor}"))),
     }
-    let tables = match codec {
-        Codec::Jpeg => tags.get(JPEG_TABLES).map(|e| e.value),
-        _ => None,
+    let mut tables = match (codec, tags.get(JPEG_TABLES)) {
+        (Codec::Jpeg, Some(field)) => Tables::shared(field.value)?,
+        _ => Tables::default(),
     };
     let bits = layout.bits();
     let picture = ysize * (xsize * bits).div_ceil(8);
@@ -1002,6 +1003,12 @@ fn read_compressed(
         let tiles = across.saturating_mul(ysize.div_ceil(chunk_rows));
         within_budget(tiles.saturating_mul(chunk_rows * row_bytes), picture)?;
     }
+    let whole = row_bytes
+        * if tiled {
+            chunk_rows
+        } else {
+            chunk_rows.min(ysize)
+        };
     // A strip or tile that is not in the file fails the picture, wherever
     // it is: every one is checked before anything is decoded.
     let chunk = |index: usize| -> Result<&[u8], DecodeError> {
@@ -1016,6 +1023,12 @@ fn read_compressed(
         if count == 0 {
             return Err(corrupt(format!("strip or tile {index} is empty")));
         }
+        // libtiff reads no more of a strip or tile over 1 MiB than this.
+        let count = if count > 1 << 20 && (count - 4096) / 10 > whole {
+            whole * 10 + 4096
+        } else {
+            count
+        };
         offset
             .checked_add(count)
             .and_then(|end| data.get(offset..end))
@@ -1060,8 +1073,8 @@ fn read_compressed(
                     let last_strip = !tiled && y + chunk_rows >= ysize;
                     let colour = jpeg_colour.expect("a JPEG TIFF's colour is decided up front");
                     jpeg(
-                        tables,
-                        compressed,
+                        &mut tables,
+                        chunk(index)?,
                         (chunk_width, rows),
                         last_strip,
                         picture,
@@ -1534,25 +1547,16 @@ fn packbits(src: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), DecodeErro
 
 /// One strip or tile of a JPEG-compressed TIFF: the shared tables, then the
 /// strip's own stream, decoded to RGB as libjpeg does, or to grey.
-fn jpeg(
-    tables: Option<&[u8]>,
-    src: &[u8],
+fn jpeg<'a>(
+    tables: &mut Tables<'a>,
+    src: &'a [u8],
     (width, rows): (usize, usize),
     last_strip: bool,
     picture: usize,
     colour: JpegColour,
     out: &mut Vec<u8>,
 ) -> Result<(), DecodeError> {
-    let stream: Vec<u8>;
-    let bytes = match tables {
-        // The tables end with EOI and the strip starts with SOI; one of each
-        // goes, as libtiff feeds the two to libjpeg.
-        Some(tables) if tables.len() >= 4 && src.len() >= 2 => {
-            stream = [&tables[..tables.len() - 2], &src[2..]].concat();
-            &stream[..]
-        }
-        _ => src,
-    };
+    let bytes = &tables.join(src)?[..];
     // libtiff's JPEGPreDecode: the stream must be the strip's or tile's size,
     // except that a last strip may hold more rows. It is checked from the
     // frame header, before anything is decoded.

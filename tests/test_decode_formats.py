@@ -30,6 +30,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 import libpixlstash
@@ -749,6 +750,134 @@ def test_jpeg_and_lzw_tiles_decode_as_in_pillow(compression):
         tags |= _rgb_tags(width, height, 5)
     data = _tiff(tiles, tags, tiled=True)
     assert _assert_same(data, f"{compression} tiles") == "same"
+
+
+def _jpeg_parts(raw: bytes, quality: int, **options) -> tuple[bytes, bytes]:
+    """The tables in the header of a 16x8 JPEG, and the JPEG without them."""
+    out = io.BytesIO()
+    Image.frombytes("RGB", (16, 8), raw).save(
+        out, "JPEG", quality=quality, subsampling=0, **options
+    )
+    data = out.getvalue()
+    tables, rest, at = b"", data[:2], 2
+    while data[at + 1] != 0xDA:
+        end = at + 2 + int.from_bytes(data[at + 2 : at + 4], "big")
+        if data[at + 1] in (0xC4, 0xDB):
+            tables += data[at:end]
+        else:
+            rest += data[at:end]
+        at = end
+    return tables, rest + data[at:]
+
+
+def _jpeg_strips(tables: bytes | None, strips: list[bytes]) -> bytes:
+    """A TIFF of 16x8 YCbCr JPEG strips with these shared tables. An empty
+    strip stands for the bytes of the last one."""
+    tags = _rgb_tags(16, 8 * len(strips), 7) | {262: (3, [6]), 278: (4, [8])}
+    tags |= {279: (4, [len(s or strips[-1]) for s in strips]), 530: (3, [1, 1])}
+    if tables is not None:
+        tags[347] = (7, b"\xff\xd8" + tables + b"\xff\xd9")
+    return _tiff(strips, tags)
+
+
+@pytest.mark.parametrize(
+    "tables",
+    [
+        "shared twice",
+        "from the strip before",
+        "never shared",
+        "replaced between scans",
+        "with a restart interval",
+        "behind stray bytes",
+        "a bad one without a scan",
+        "a bad one behind its scan",
+        "a cut one behind the picture",
+        "a cut one behind a second scan",
+        "in a strip without an end",
+        "a cut one at the strip's end",
+        "one cut in its counts",
+    ],
+)
+def test_a_jpeg_strip_uses_the_tables_that_libjpeg_would_use(tables):
+    """libjpeg keeps the last table it read for each id, from the shared
+    tables and the strips before too, and builds it when a scan uses it."""
+    raw = np.random.default_rng(4).integers(0, 256, 16 * 8 * 3, np.uint8).tobytes()
+    (fine, strip), (coarse, coarse_strip) = _jpeg_parts(raw, 90), _jpeg_parts(raw, 30)
+    first, scans = _jpeg_parts(raw, 90, progressive=True)
+    second, last = scans.index(b"\xff\xc4"), scans.rindex(b"\xff\xc4")
+    one_code = b"\xff\xc4\0\x14" + scans[last + 4 : last + 5] + b"\1" + bytes(16)
+    # Three codes of one bit, for DC table 0 or 3.
+    bad = b"\xff\xc4\0\x16%c\3" + bytes(15) + b"\0\1\2"
+    sos = strip.index(b"\xff\xda")
+    grey = b"\xff\xda\0\x08\1\1\0\0\x3f\0" + strip[sos + 14 : -2]
+    own = strip[:2] + fine + strip[2:]
+    own_coarse = strip[:2] + coarse + coarse_strip[2:]
+    shared, strips = {
+        "shared twice": (coarse + fine, [strip]),
+        "from the strip before": (fine, [strip, own_coarse, coarse_strip]),
+        "never shared": (None, [own, strip]),
+        "replaced between scans": (first, [scans[:last] + one_code + scans[last:]]),
+        "with a restart interval": (b"\xff\xdd\0\4\0\1" + fine, [strip]),
+        "behind stray bytes": (None, [own[:2] + b"stray" + own[2:]]),
+        "a bad one without a scan": (bad % 3 + fine, [strip]),
+        "a bad one behind its scan": (
+            first,
+            [scans[:second] + bad % 0 + scans[second:]],
+        ),
+        "a cut one behind the picture": (
+            fine,
+            [strip[:-2] + coarse + bad[:9] + strip[-2:], coarse_strip],
+        ),
+        "a cut one behind a second scan": (
+            fine,
+            [strip[:sos] + grey + strip[sos:-2] + bad[:9] + strip[-2:]],
+        ),
+        "in a strip without an end": (first, [scans[:-2]]),
+        "a cut one at the strip's end": (first, [scans[:-2] + coarse[:20]]),
+        "one cut in its counts": (first, [scans[:-2] + bad[:9]]),
+    }[tables]
+    refused = tables in ("a cut one behind a second scan", "one cut in its counts")
+    assert _assert_same(_jpeg_strips(shared, strips), tables) == (
+        "refused" if refused else "same"
+    )
+
+
+@pytest.mark.parametrize("where", ["shared", "in one strip"])
+def test_large_jpeg_tables_for_many_strips_do_not_take_long(where):
+    """1 MB of tables, each replaced by the next, for 800 strips. This took
+    more than 30 seconds when every strip built all of them."""
+    tables, strip = _jpeg_parts(bytes(16 * 8 * 3), 90)
+    tables = (b"\xff\xc4\xff\xf0" + bytes(17) * 3854) * 15 + tables
+    if where == "in one strip":
+        tables, strip = None, strip[:2] + tables + strip[2:]
+    data = _jpeg_strips(tables, [b""] * 799 + [strip])
+    start = time.monotonic()
+    libpixlstash.decode(data)
+    seconds = time.monotonic() - start
+    assert seconds < 5, seconds
+    assert _assert_same(data, where) == "same"
+
+
+@pytest.mark.parametrize(
+    ("codec", "outcome"), [("jpeg", "same"), ("packbits", "refused")]
+)
+def test_a_strip_is_read_only_as_far_as_libtiff_reads_it(codec, outcome):
+    """Of a strip over 1 MiB, libtiff reads ten times its decoded size and 4096
+    bytes. Here 10 MB that decode to nothing are in the strip: behind a JPEG's
+    scan, for 3,000 strips, or in front of the PackBits data."""
+    raw = bytes(16 * 8 * 3)
+    if codec == "jpeg":
+        tables, strip = _jpeg_parts(raw, 90)
+        strip = strip[:-2] + bytes(10_000_000) + strip[-2:]
+        data = _jpeg_strips(tables, [b""] * 2999 + [strip])
+    else:
+        strip = b"\x80" * 10_000_000 + _libtiff_strip(raw, 16, 8, codec)
+        # More rows in a strip than the picture has: only the picture's count.
+        data = _rgb_strip_tiff(strip, 16, 8, 32773, **{"278": (4, [1 << 20])})
+    start = time.monotonic()
+    assert _assert_same(data, codec) == outcome
+    seconds = time.monotonic() - start
+    assert seconds < 5, seconds
 
 
 def test_a_strip_without_a_byte_count_runs_to_the_end_of_the_file():

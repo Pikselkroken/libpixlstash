@@ -33,6 +33,7 @@ pub mod gif;
 #[cfg(feature = "native")]
 mod heif;
 pub mod image;
+mod jpeg_tables;
 pub mod opencv;
 pub mod orient;
 pub mod pillow;
