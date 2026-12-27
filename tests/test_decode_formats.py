@@ -245,6 +245,33 @@ def test_random_gifs_decode_to_pillows_bytes(seed, tmp_path):
         assert libpixlstash.gif_is_animated(str(path)) == animated, f"gif {seed}/{n}"
 
 
+@pytest.mark.parametrize("screen", [(0, 0), (0, 48), (64, 0)])
+def test_a_gif_with_an_empty_screen_grows_to_its_frame_as_in_pillow(screen, tmp_path):
+    path = tmp_path / "picture.gif"
+    first, second = (_noise(random.Random(n), 20, 12).quantize(8) for n in (1, 2))
+    for more in ([], [second]):
+        out = io.BytesIO()
+        first.save(out, "GIF", save_all=True, append_images=more)
+        data = bytearray(out.getvalue())
+        data[6:10] = struct.pack("<HH", *screen)
+        assert _assert_same(bytes(data), f"{screen} screen") == "same"
+        path.write_bytes(data)
+        assert libpixlstash.gif_is_animated(str(path)) == bool(more)
+
+
+@pytest.mark.parametrize(
+    "frame, message",
+    [((20_000, 10_000), "cannot be made"), ((5, 0), "first frame is empty")],
+    ids=["over-the-limit", "empty"],
+)
+def test_an_empty_screen_does_not_let_a_bad_gif_frame_through(frame, message):
+    data = b"GIF89a" + bytes(7) + b"," + struct.pack("<HHHH", 0, 8, *frame)
+    data += b"\0\x02" + _gif_blocks(_gif_lzw([0], 2)) + b";"
+    assert _assert_same(data, f"{frame} frame") == "refused"
+    with pytest.raises(ValueError, match=message):
+        libpixlstash.decode(data)
+
+
 def test_an_end_code_early_in_a_frame_reads_on_as_pillow_does():
     """Pillow reads 64 KiB more of the file at an early end code and goes on
     decoding what follows; with nothing after it, the picture is cut off."""

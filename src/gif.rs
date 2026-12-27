@@ -160,8 +160,6 @@ fn first_frame(data: &[u8]) -> Result<FirstFrame<'_>, DecodeError> {
     }
     let screen_width = usize::from(u16::from_le_bytes([header[6], header[7]]));
     let screen_height = usize::from(u16::from_le_bytes([header[8], header[9]]));
-    // Image.open checks the logical screen before anything is decoded.
-    check_size(screen_width, screen_height)?;
     let flags = header[10];
     let mut global = None;
     if flags & 0x80 != 0 {
