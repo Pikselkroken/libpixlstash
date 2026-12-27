@@ -156,9 +156,13 @@ def test_many_random_sizes_agree_with_both_libraries():
         )
 
 
+# The turn copies in squares. These sizes are smaller than one, one pixel past
+# it, and several with a part left over on each side.
+@pytest.mark.parametrize("size", [(5, 7), (1, 200), (200, 1), (33, 65), (150, 91)])
+@pytest.mark.parametrize("channels", [1, 3, 4])
 @pytest.mark.parametrize("orientation", range(1, 9))
-def test_exif_transpose_is_pillows(orientation):
-    pixels = _pictures(5, 7, 3)["noise"]
+def test_exif_transpose_is_pillows(orientation, channels, size):
+    pixels = _pictures(*size, channels)["noise"]
     picture = Image.fromarray(pixels)
     picture.getexif()[0x0112] = orientation
     want = np.asarray(ImageOps.exif_transpose(picture))

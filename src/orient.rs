@@ -33,34 +33,64 @@ pub fn exif_transpose_into<'a>(
     mut out: Vec<u8>,
 ) -> Result<Image, ImageError> {
     let src = src.into();
-    let (w, h) = (src.width(), src.height());
-    // For each orientation: the output size, and where output pixel (x, y)
-    // comes from in the source.
-    let swaps = matches!(orientation, 5..=8);
-    let pick: fn(usize, usize, usize, usize) -> (usize, usize) = match orientation {
+    let (w, h, cn) = (src.width(), src.height(), src.channels());
+    // Output pixel (x, y) is source pixel `start + x * dx + y * dy`, with the
+    // source's pixels counted in reading order.
+    let (down, last) = (w as isize, w * h - 1);
+    let (start, dx, dy) = match orientation {
         1 => return Ok(src.to_image()),
-        2 => |x, y, w, _h| (w - 1 - x, y),
-        3 => |x, y, w, h| (w - 1 - x, h - 1 - y),
-        4 => |x, y, _w, h| (x, h - 1 - y),
-        5 => |x, y, _w, _h| (y, x),
-        6 => |x, y, _w, h| (y, h - 1 - x),
-        7 => |x, y, w, h| (w - 1 - y, h - 1 - x),
-        8 => |x, y, w, _h| (w - 1 - y, x),
+        2 => (w - 1, -1, down),
+        3 => (last, -1, -down),
+        4 => (last + 1 - w, 1, -down),
+        5 => (0, down, 1),
+        6 => (last + 1 - w, -down, 1),
+        7 => (last, -down, -1),
+        8 => (w - 1, down, -1),
         other => return Err(ImageError::Orientation(other)),
     };
-    let (out_w, out_h) = if swaps { (h, w) } else { (w, h) };
-    let cn = src.channels();
-    let data = src.data();
+    let (out_w, out_h) = if orientation > 4 { (h, w) } else { (w, h) };
     out.clear();
-    out.reserve_exact(out_w * out_h * cn);
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let (sx, sy) = pick(x, y, w, h);
-            let at = (sy * w + sx) * cn;
-            out.extend_from_slice(&data[at..at + cn]);
-        }
+    out.reserve_exact(w * h * cn);
+    out.resize(w * h * cn, 0);
+    match cn {
+        1 => copy_tiles::<1>(src.data(), &mut out, out_w, start, dx, dy),
+        3 => copy_tiles::<3>(src.data(), &mut out, out_w, start, dx, dy),
+        _ => copy_tiles::<4>(src.data(), &mut out, out_w, start, dx, dy),
     }
     Ok(Image::from_parts(out_w, out_h, cn, out))
+}
+
+/// The side of the squares [`copy_tiles`] works in, in pixels.
+const TILE: usize = 32;
+
+/// Fill `out`, whose rows are `width` pixels of `CN` channels: its pixel
+/// (x, y) is pixel `start + x * dx + y * dy` of `src`.
+///
+/// A turned row reads down a source column, a cache line for each pixel, and
+/// the next row needs the same lines again. In small squares, as Pillow's
+/// `Geometry.c` works, they are still in the cache.
+fn copy_tiles<const CN: usize>(
+    src: &[u8],
+    out: &mut [u8],
+    width: usize,
+    start: usize,
+    dx: isize,
+    dy: isize,
+) {
+    let src = src.as_chunks::<CN>().0;
+    let out = out.as_chunks_mut::<CN>().0;
+    for (band, rows) in out.chunks_mut(width * TILE).enumerate() {
+        for x in (0..width).step_by(TILE) {
+            for (y, row) in rows.chunks_exact_mut(width).enumerate() {
+                let y = band * TILE + y;
+                let mut at = start.wrapping_add_signed(x as isize * dx + y as isize * dy);
+                for px in &mut row[x..width.min(x + TILE)] {
+                    *px = src[at];
+                    at = at.wrapping_add_signed(dx);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
