@@ -60,6 +60,8 @@ ask for the source at <https://github.com/pikselkroken/libpixlstash/issues>.
 
 The Python module compiles these crates in, at the versions `Cargo.lock`
 pins. Crates used only at build time (the proc-macro crates) are not in it.
+image-webp is version 0.2.5 changed by upstream pull request #211, from
+<https://github.com/Pikselkroken/image-webp>.
 
 | Crates | Licence used |
 |---|---|

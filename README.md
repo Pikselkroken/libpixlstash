@@ -180,26 +180,33 @@ A lossless WebP's Huffman tables are not bounded by its size. A picture
 can name up to 65,536 groups of five tables, and a group's tables take up
 to 50 KiB, so a file of a few MB could make the decoder take gigabytes.
 
-**Known gap.** The crate uses `image-webp` 0.2.5 from crates.io, which
-builds every group a picture names, and its memory limit does not count
-them. A 3.7 MB file of one pixel that names 65,536 groups makes the process
-take about 580 MB, and a crafted file can ask for more, until an allocation
-fails and the process ends. Upstream pull request #211 (image-rs/image-webp)
-fixes this: it builds only the groups a picture uses, as libwebp does, and
-counts the tables against the limit. With it, the limit below holds, and the
-crate moves to the first release that has it.
+The wheels, and every build of this repository, use `image-webp` 0.2.5 with
+upstream pull request #211 (image-rs/image-webp), which no release has yet.
+`[patch.crates-io]` in `Cargo.toml` names the commit. It builds only the
+groups a picture uses and still checks the others, as libwebp does, and it
+counts the tables against the decoder's memory limit.
+
+**Known gap.** A Rust program that depends on this crate, from crates.io, git
+or a path, does not get this fix, because Cargo ignores a dependency's patch.
+There, `image-webp` 0.2.5 builds every group a picture names, and its memory
+limit does not count them. A 3.8 MB file of one pixel that names 65,536
+groups makes the process take about 700 MB, and a crafted file can ask for
+more, until an allocation fails and the process ends. The program closes the
+gap by copying the `[patch.crates-io]` section into its own workspace's
+`Cargo.toml`. The first `image-webp` release that has the fix ends both the
+patch and the gap.
 
 The limit: the working memory checked above, room for the lossy decoder to
 grow its buffer for the file, and 160 MiB for the tables
 (`WEBP_TABLE_BYTES`). libwebp's encoder writes at most 2,600 groups, at most
 130 MiB of tables. Only the working memory is checked before decoding, so a
-small WebP does not need the whole allowance free.
+small WebP does not need the whole allowance free. A picture that needs more
+is valid but refused with a `ValueError`, for the caller to open with Pillow.
 
 `test_huffman_tables_stay_within_the_webp_memory_limit` checks the two
-files under a memory budget. It is a strict expected failure until the fix
-is released, so it turns red the day `image-webp` gets it. Other tests check
-that each group paints its own blocks and that a picture with 2,600 groups
-still decodes.
+files under a memory budget: the one-pixel file decodes, and a picture that
+uses all 65,536 groups is refused. Other tests check that each group paints
+its own blocks and that a picture with 2,600 groups still decodes.
 
 Known limits, all on damaged files:
 
