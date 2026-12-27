@@ -246,6 +246,20 @@ work moves here, off the GIL.
   cancelled batch did not start. The others are still made.
 - `clip_prepare_frames(frames)`, the same for frames already decoded, such
   as a video's, and `dhash(image)` for one picture.
+- `pixlstash_tagger_prepare_files(paths, faces, crop_size, face_scale,
+  workers, cancel)`, for the tag task: the PixlStash tagger's 576 by 576
+  input and, when `faces` is given, a quality crop. That is a square cut at
+  full size around the picture's largest face, or at the centre. It gives
+  the inputs, the crops, what each crop shows, and the exceptions. Both
+  arrays are `uint8`, so a picture that failed is a row of zeros: look for
+  it in the exceptions. A face box that has no size, is not finite or has
+  its centre outside the picture costs only the crop, which is zeros with
+  `None` for what it shows. That is not an exception. Only the first frame of
+  an animated file is used, as Pillow gives it. A caller who needs the video
+  path's frame must send such files there.
+- `wd14_prepare_files(paths, size, faces, crop_size, face_scale, workers,
+  cancel)`, the same for the WD14 tagger, whose input is the padded square
+  in BGR.
 - `Cancel()` is the flag a batch checks between pictures.
 
 `tests/test_prepare.py` compares them with the task's own Python on every

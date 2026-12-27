@@ -205,7 +205,12 @@ pub fn wd14_preprocess<'a>(
     img: impl Into<ImageView<'a>>,
     size: usize,
 ) -> Result<Vec<f32>, ImageError> {
-    let img = img.into();
+    let square = wd14_square(img.into(), size)?;
+    Ok(square.data().iter().map(|&v| f32::from(v)).collect())
+}
+
+/// [`wd14_preprocess`] before its last step, as whole numbers.
+pub(crate) fn wd14_square(img: ImageView<'_>, size: usize) -> Result<Image, ImageError> {
     if img.channels() != 3 {
         return Err(ImageError::Channels(img.channels()));
     }
@@ -215,8 +220,7 @@ pub fn wd14_preprocess<'a>(
             height: img.height(),
         });
     }
-    let resized = resize_area_rows(&PaddedBgr::new(img), size, size)?;
-    Ok(resized.data().iter().map(|&v| f32::from(v)).collect())
+    resize_area_rows(&PaddedBgr::new(img), size, size)
 }
 
 #[cfg(test)]

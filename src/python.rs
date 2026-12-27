@@ -34,7 +34,7 @@ use crate::batch::{Panicked, guarded, guarded as no_panic, parallel_map, paralle
 use crate::chain::{ChainError, ClipImage, DEFAULT_BATCH, Wd14};
 use crate::decode::DecodeError;
 use crate::image::{Image, ImageError, ImageView, check_size};
-use crate::prepare::{self, ClipPrepared, PrepareError};
+use crate::prepare::{self, ClipPrepared, FaceBox, PrepareError, QualityCrops, TaggerPrepared};
 use crate::runtime::{self, Model, ModelError, Provider};
 use crate::{opencv, orient, pillow, preprocess};
 
@@ -698,6 +698,204 @@ fn dhash(py: Python<'_>, image: Bound<'_, PyAny>) -> PyResult<String> {
     })
 }
 
+/// ``(full, crops, kinds, errors)``, as [`pixlstash_tagger_prepare_files`]
+/// describes them.
+type TaggerArrays<'py> = (
+    Bound<'py, PyArrayDyn<u8>>,
+    Option<Bound<'py, PyArrayDyn<u8>>>,
+    Vec<Option<&'static str>>,
+    Bound<'py, PyDict>,
+);
+
+/// Pictures of `side` x `side` pixels in 3 channels, one after another in one
+/// buffer. A missing one is zeros.
+fn square_rows<'a>(
+    pictures: impl ExactSizeIterator<Item = Option<&'a Image>>,
+    side: usize,
+) -> PyResult<Vec<u8>> {
+    let (n, per) = (pictures.len(), side * side * 3);
+    let mut out = Vec::new();
+    out.try_reserve_exact(n.saturating_mul(per))
+        .map_err(|e| PyMemoryError::new_err(format!("{n} pictures of {per} bytes: {e}")))?;
+    for picture in pictures {
+        match picture {
+            Some(picture) => out.extend_from_slice(picture.data()),
+            None => out.resize(out.len() + per, 0),
+        }
+    }
+    Ok(out)
+}
+
+/// Run `prepare`, one of the crate's functions for a tagger whose input is
+/// `side` x `side` pixels, and give its pictures back as arrays.
+fn tagger_arrays<'py>(
+    py: Python<'py>,
+    paths: &[PathBuf],
+    side: usize,
+    crops: Option<&QualityCrops>,
+    workers: Option<usize>,
+    cancel: Option<&Py<Cancel>>,
+    prepare: impl FnOnce(usize, &AtomicBool) -> Vec<Result<TaggerPrepared, PrepareError>> + Send,
+) -> PyResult<TaggerArrays<'py>> {
+    let n = paths.len();
+    let workers = batch_threads(workers, n)?;
+    check_size(side, side).map_err(value_error)?;
+    if let Some(crops) = crops {
+        check_size(crops.size, crops.size).map_err(value_error)?;
+        if crops.faces.len() != n {
+            return Err(PyValueError::new_err(format!(
+                "faces has {} entries for {n} paths",
+                crops.faces.len()
+            )));
+        }
+        if crops
+            .face_scale
+            .is_some_and(|s| !(s > 0.0 && s.is_finite()))
+        {
+            return Err(PyValueError::new_err(
+                "face_scale must be a number above 0, or None",
+            ));
+        }
+    }
+    let (results, full, cut) = py.detach(|| {
+        let never = AtomicBool::new(false);
+        let results = prepare(workers, cancel.map_or(&never, |c| &c.get().set));
+        let full = results.iter().map(|r| Some(&r.as_ref().ok()?.full));
+        let full = square_rows(full, side)?;
+        let cut = results
+            .iter()
+            .map(|r| Some(&r.as_ref().ok()?.crop.as_ref()?.0));
+        let cut = crops.map(|c| square_rows(cut, c.size)).transpose()?;
+        PyResult::Ok((results, full, cut))
+    })?;
+    let (prepared, errors) = split(py, results, prepare_error)?;
+    let kinds = prepared
+        .into_iter()
+        .map(|p| p?.crop.map(|(_, kind)| kind.as_str()))
+        .collect();
+    let array = |rows, side| PyArray1::from_vec(py, rows).reshape(vec![n, side, side, 3]);
+    let cut = crops
+        .zip(cut)
+        .map(|(c, rows)| array(rows, c.size))
+        .transpose()?;
+    Ok((array(full, side)?, cut, kinds, errors))
+}
+
+/// What the tag task makes from each picture file for the PixlStash tagger,
+/// from one decode, turned upright by its EXIF orientation: the tagger's
+/// input and a quality crop.
+///
+/// Only the first frame of an animated file is used, as Pillow gives it. A
+/// caller who needs the video path's frame must send such files there: for a
+/// transparent GIF, OpenCV gives other pixels.
+///
+/// Returns ``(full, crops, kinds, errors)``:
+///
+/// - ``full``: a ``uint8`` RGB array of shape ``(len(paths), 576, 576, 3)``,
+///   each whole picture resized with Pillow's bilinear filter.
+/// - ``crops``: a ``uint8`` RGB array of shape ``(len(paths), crop_size,
+///   crop_size, 3)``, or ``None`` without ``faces``.
+/// - ``kinds``: what each crop shows. ``"face"``; ``"upscaled_face"``, with
+///   ``face_scale``, a face whose square was smaller than the crop;
+///   ``"centre"``, for a picture with no face; ``"small_face"``, with
+///   ``face_scale``, the centre for a face under 48 pixels; or ``None`` for no
+///   crop.
+/// - ``errors``: a dict from the place of each picture that failed to its
+///   exception, as ``clip_prepare_files`` gives it.
+///
+/// ``uint8`` has no NaN, so a failed picture's rows are **zeros**, which is
+/// also a black picture: look in ``errors`` before using a row. A picture can
+/// also miss only its crop. That is not an error: its ``kinds`` entry is
+/// ``None``, its row in ``crops`` is zeros, and its row in ``full`` is good.
+///
+/// ``faces`` has one entry for each path: the box of the picture's largest
+/// face as four numbers ``(x1, y1, x2, y2)`` in pixels of the upright picture,
+/// or ``None`` for a picture with no face. The square cut around a face is
+/// ``face_scale`` times the long side of its box, or ``crop_size`` pixels when
+/// ``face_scale`` is ``None``. It slides inward at the picture's edge. A box is
+/// refused, and gives no crop, when it has no size, when its centre is not in
+/// the picture, or when a number in it is NaN or infinite. So ``(0, 0, 0, 0)``
+/// gives no crop, while ``None`` gives the centre crop.
+///
+/// An entry that is not four numbers is a ``ValueError`` or a ``TypeError`` for
+/// the whole call, raised before any picture is read. It does not name the
+/// picture, so check stored boxes first.
+///
+/// ``workers`` pictures are prepared at a time, without the GIL; by default
+/// one per core. Setting ``cancel`` stops the batch between pictures.
+#[pyfunction]
+#[pyo3(signature = (paths, faces = None, crop_size = 320, face_scale = None, workers = None, cancel = None))]
+fn pixlstash_tagger_prepare_files<'py>(
+    py: Python<'py>,
+    paths: Vec<PathBuf>,
+    faces: Option<Vec<Option<FaceBox>>>,
+    crop_size: usize,
+    face_scale: Option<f64>,
+    workers: Option<usize>,
+    cancel: Option<Py<Cancel>>,
+) -> PyResult<TaggerArrays<'py>> {
+    no_panic(|| {
+        let crops = faces.as_deref().map(|faces| QualityCrops {
+            faces,
+            size: crop_size,
+            face_scale,
+        });
+        let (crops, side) = (crops.as_ref(), prepare::PIXLSTASH_TAGGER_IMAGE_SIZE);
+        tagger_arrays(
+            py,
+            &paths,
+            side,
+            crops,
+            workers,
+            cancel.as_ref(),
+            |n, flag| prepare::pixlstash_tagger_prepare_files(&paths, crops, n, flag),
+        )
+    })
+}
+
+/// [`pixlstash_tagger_prepare_files`] for the WD14 tagger.
+///
+/// ``full`` is WD14's input: a ``uint8`` **BGR** array of shape ``(len(paths),
+/// size, size, 3)``, each whole picture on a white square. Its numbers are the
+/// ones ``wd14_preprocess`` gives, so ``full.astype(numpy.float32)`` is what
+/// the model takes. ``crops`` stays RGB. The other arguments and results are
+/// the same, and so are the rules for a wrong ``faces`` entry and for an
+/// animated file.
+///
+/// A picture with a side over 32,768 pixels is a ``ValueError``, as in
+/// ``wd14_preprocess``, and it gives no crop.
+#[pyfunction]
+#[pyo3(signature = (paths, size = preprocess::WD14_IMAGE_SIZE, faces = None, crop_size = 320, face_scale = None, workers = None, cancel = None))]
+#[expect(clippy::too_many_arguments, reason = "each is an argument in Python")]
+fn wd14_prepare_files<'py>(
+    py: Python<'py>,
+    paths: Vec<PathBuf>,
+    size: usize,
+    faces: Option<Vec<Option<FaceBox>>>,
+    crop_size: usize,
+    face_scale: Option<f64>,
+    workers: Option<usize>,
+    cancel: Option<Py<Cancel>>,
+) -> PyResult<TaggerArrays<'py>> {
+    no_panic(|| {
+        let crops = faces.as_deref().map(|faces| QualityCrops {
+            faces,
+            size: crop_size,
+            face_scale,
+        });
+        let crops = crops.as_ref();
+        tagger_arrays(
+            py,
+            &paths,
+            size,
+            crops,
+            workers,
+            cancel.as_ref(),
+            |n, flag| prepare::wd14_prepare_files(&paths, size, crops, n, flag),
+        )
+    })
+}
+
 fn model_error(err: ModelError) -> PyErr {
     PyRuntimeError::new_err(err.to_string())
 }
@@ -954,6 +1152,8 @@ fn libpixlstash(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(clip_prepare_files, m)?)?;
     m.add_function(wrap_pyfunction!(clip_prepare_frames, m)?)?;
     m.add_function(wrap_pyfunction!(dhash, m)?)?;
+    m.add_function(wrap_pyfunction!(pixlstash_tagger_prepare_files, m)?)?;
+    m.add_function(wrap_pyfunction!(wd14_prepare_files, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(gif_is_animated, m)?)?;
     m.add_function(wrap_pyfunction!(load_onnxruntime, m)?)?;

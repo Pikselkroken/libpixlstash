@@ -1,9 +1,13 @@
-//! What the image embedding task makes from each picture, from one decode:
-//! CLIP's input and the perceptual hash (dHash).
+//! What PixlStash's tasks make from each picture before a model runs, from one
+//! decode.
 //!
-//! The task reads a picture as `exif_transposed(Image.open(path))
-//! .convert("RGB")`, turned upright as it is shown, and makes both from that
-//! one frame:
+//! Each task reads a picture in RGB, turned upright as it is shown. The image
+//! embedding task uses `exif_transposed(Image.open(path)).convert("RGB")`. The
+//! tag task uses `ImageOps.exif_transpose`, and PixlStash's shared loader, which
+//! uses `exif_transposed`, for a file where that fails.
+//!
+//! The image embedding task makes CLIP's input and the perceptual hash (dHash)
+//! from that one frame:
 //!
 //! - the dHash, `ImageEmbeddingTask._compute_dhash`: the frame as grey
 //!   (`convert("L")`), a LANCZOS resize to 9 by 8, and one bit per pair of
@@ -13,6 +17,10 @@
 //!
 //! Video frames, which the task reads with OpenCV, go through [`clip_prepare`]
 //! as RGB pixels.
+//!
+//! The tag task makes the tagger's input, the whole picture on a small square,
+//! and a quality crop: a square cut at full size, around the largest face or
+//! at the centre, for the tags that a reduced picture cannot show.
 
 use std::fmt;
 use std::io;
@@ -144,10 +152,15 @@ pub fn clip_prepare<'a>(picture: impl Into<ImageView<'a>>) -> Result<ClipPrepare
 ///
 /// See [`PrepareError`].
 pub fn clip_prepare_file(path: &Path) -> Result<ClipPrepared, PrepareError> {
+    clip_prepare(&read_upright(path)?)
+}
+
+/// The picture in the file at `path`, turned upright, in RGB.
+fn read_upright(path: &Path) -> Result<Image, PrepareError> {
     let bytes = decode::read_file(path)?;
     let decoded = decode::decode(&bytes)?;
     drop(bytes);
-    clip_prepare(&decoded.upright()?)
+    Ok(decoded.upright()?)
 }
 
 /// [`clip_prepare_file`] for each of `paths`, `workers` pictures at a time,
@@ -158,11 +171,214 @@ pub fn clip_prepare_files(
     workers: usize,
     cancel: &AtomicBool,
 ) -> Vec<Result<ClipPrepared, PrepareError>> {
-    parallel_map(paths.len(), workers, |i| {
+    each_picture(paths.len(), workers, cancel, |i| {
+        clip_prepare_file(&paths[i])
+    })
+}
+
+/// `prepare(i)` for each of `n` pictures, `workers` at a time, until `cancel`
+/// is set. A panic is that picture's error.
+fn each_picture<T: Send>(
+    n: usize,
+    workers: usize,
+    cancel: &AtomicBool,
+    prepare: impl Fn(usize) -> Result<T, PrepareError> + Sync,
+) -> Vec<Result<T, PrepareError>> {
+    parallel_map(n, workers, |i| {
         if cancel.load(Ordering::Relaxed) {
             return Err(PrepareError::Cancelled);
         }
-        guarded(|| clip_prepare_file(&paths[i]))
+        guarded(|| prepare(i))
+    })
+}
+
+/// The side of the PixlStash tagger's square input.
+pub(crate) const PIXLSTASH_TAGGER_IMAGE_SIZE: usize = 576;
+
+/// A face whose box's long side is below this gets no crop of its own size:
+/// enlarged that much it would show blur, not a face.
+const MIN_FACE_SIDE: f64 = 48.0;
+
+/// A face's box: left, top, right and bottom, in pixels of the upright picture.
+pub type FaceBox = [f64; 4];
+
+/// The quality crops a batch makes, one for each picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QualityCrops<'a> {
+    /// Each picture's largest face, or `None` for a picture with no face,
+    /// whose crop is cut at the centre.
+    pub faces: &'a [Option<FaceBox>],
+    /// The side every crop is resized to.
+    pub size: usize,
+    /// The side of the square around a face, as a multiple of the long side of
+    /// its box. With `None` the square is `size` pixels, whatever the face's.
+    pub face_scale: Option<f64>,
+}
+
+/// What a quality crop shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropKind {
+    /// The face.
+    Face,
+    /// The face, from a square smaller than the crop, so it was enlarged.
+    UpscaledFace,
+    /// The centre of a picture with no face.
+    Centre,
+    /// The centre of a picture whose face is too small for its own crop.
+    SmallFace,
+}
+
+impl CropKind {
+    /// PixlStash's name for it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CropKind::Face => "face",
+            CropKind::UpscaledFace => "upscaled_face",
+            CropKind::Centre => "centre",
+            CropKind::SmallFace => "small_face",
+        }
+    }
+}
+
+/// One picture, prepared for a tagger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaggerPrepared {
+    /// The whole picture, as the tagger's square input.
+    pub full: Image,
+    /// The quality crop, in RGB, and what it shows. `None` when none was asked
+    /// for, or when the face's box was refused: it has no size, its numbers
+    /// are not finite, or its centre is not in the picture.
+    pub crop: Option<(Image, CropKind)>,
+}
+
+/// The square to cut for a `width` x `height` picture's quality crop, as its
+/// left, top and side, or `None` for a refused box.
+///
+/// The square stays in the picture. It slides inward at an edge, and only one
+/// longer than the picture's short side shrinks.
+fn crop_square(
+    width: usize,
+    height: usize,
+    face: Option<FaceBox>,
+    crops: &QualityCrops,
+) -> Option<([usize; 3], CropKind)> {
+    let (w, h, size) = (width as f64, height as f64, crops.size as f64);
+    // Python's round() rounds half to even.
+    let square = |cx: f64, cy: f64, side: f64| {
+        let side = side.round_ties_even().clamp(1.0, w.min(h));
+        let start = |c: f64, len: f64| (c - side / 2.0).round_ties_even().clamp(0.0, len - side);
+        [start(cx, w), start(cy, h), side].map(|v| v as usize)
+    };
+    let centre = square(w / 2.0, h / 2.0, size);
+    let Some([x1, y1, x2, y2]) = face else {
+        return Some((centre, CropKind::Centre));
+    };
+    let long_side = (x2 - x1).max(y2 - y1);
+    let (cx, cy) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+    // A NaN or an infinity anywhere in the box makes one of these false.
+    if !(long_side > 0.0 && (0.0..=w).contains(&cx) && (0.0..=h).contains(&cy)) {
+        return None;
+    }
+    match crops.face_scale {
+        None => Some((square(cx, cy, size), CropKind::Face)),
+        Some(_) if long_side < MIN_FACE_SIDE => Some((centre, CropKind::SmallFace)),
+        Some(scale) => {
+            // The box's sides can still overflow, and Python cannot round that.
+            let side = Some(scale * long_side).filter(|side| side.is_finite())?;
+            let cut = square(cx, cy, side);
+            let kind = if cut[2] < crops.size {
+                CropKind::UpscaledFace
+            } else {
+                CropKind::Face
+            };
+            Some((cut, kind))
+        }
+    }
+}
+
+/// The quality crop of an upright picture, and what it shows.
+fn quality_crop(
+    picture: &Image,
+    face: Option<FaceBox>,
+    crops: &QualityCrops,
+) -> Result<Option<(Image, CropKind)>, PrepareError> {
+    let (width, height, cn) = (picture.width(), picture.height(), picture.channels());
+    let Some(([left, top, side], kind)) = crop_square(width, height, face, crops) else {
+        return Ok(None);
+    };
+    let mut cut = decode::with_capacity(side * side * cn)?;
+    for y in top..top + side {
+        cut.extend_from_slice(&picture.row(y)[left * cn..(left + side) * cn]);
+    }
+    let cut = Image::from_parts(side, side, cn, cut);
+    let crop = pillow::resize(&cut, crops.size, crops.size, Filter::Bilinear)?;
+    Ok(Some((crop, kind)))
+}
+
+/// What the tag task makes from each of `paths` for the PixlStash tagger,
+/// `workers` pictures at a time, in the order given: the whole picture in RGB,
+/// resized to 576 x 576 with Pillow's bilinear filter whatever its shape, and
+/// its quality crop, if `crops` asks for them. `cancel` works as in
+/// [`clip_prepare_files`].
+///
+/// # Panics
+///
+/// When `crops` does not have one face entry for each path.
+pub fn pixlstash_tagger_prepare_files(
+    paths: &[PathBuf],
+    crops: Option<&QualityCrops>,
+    workers: usize,
+    cancel: &AtomicBool,
+) -> Vec<Result<TaggerPrepared, PrepareError>> {
+    let side = PIXLSTASH_TAGGER_IMAGE_SIZE;
+    tagger_prepare_files(paths, crops, workers, cancel, |picture| {
+        pillow::resize(picture, side, side, Filter::Bilinear)
+    })
+}
+
+/// [`pixlstash_tagger_prepare_files`] for the WD14 tagger, whose input is the
+/// whole picture on a white square of `size` pixels, in BGR: the numbers
+/// [`preprocess::wd14_preprocess`] gives, as `u8`. The crops stay RGB.
+///
+/// A picture with a side over [`preprocess::WD14_MAX_PADDED_SIDE`] fails, and
+/// its crop with it.
+///
+/// # Panics
+///
+/// When `crops` does not have one face entry for each path.
+pub fn wd14_prepare_files(
+    paths: &[PathBuf],
+    size: usize,
+    crops: Option<&QualityCrops>,
+    workers: usize,
+    cancel: &AtomicBool,
+) -> Vec<Result<TaggerPrepared, PrepareError>> {
+    tagger_prepare_files(paths, crops, workers, cancel, |picture| {
+        preprocess::wd14_square(picture.into(), size)
+    })
+}
+
+/// The part of the tag task's work that its taggers share. `full` makes a
+/// tagger's input from the upright picture.
+fn tagger_prepare_files(
+    paths: &[PathBuf],
+    crops: Option<&QualityCrops>,
+    workers: usize,
+    cancel: &AtomicBool,
+    full: impl Fn(&Image) -> Result<Image, ImageError> + Sync,
+) -> Vec<Result<TaggerPrepared, PrepareError>> {
+    assert!(
+        crops.is_none_or(|crops| crops.faces.len() == paths.len()),
+        "the crops need one face entry for each path"
+    );
+    each_picture(paths.len(), workers, cancel, |i| {
+        let picture = read_upright(&paths[i])?;
+        let crop = match crops {
+            Some(crops) => quality_crop(&picture, crops.faces[i], crops)?,
+            None => None,
+        };
+        let full = full(&picture)?;
+        Ok(TaggerPrepared { full, crop })
     })
 }
 
@@ -215,6 +431,64 @@ mod tests {
                 .iter()
                 .all(|r| matches!(r, Err(PrepareError::Cancelled)))
         );
+    }
+
+    #[test]
+    fn a_face_is_cut_as_a_square_inside_the_picture() {
+        let cut = |(w, h), face, size, face_scale| {
+            let crops = QualityCrops {
+                faces: &[],
+                size,
+                face_scale,
+            };
+            crop_square(w, h, Some(face), &crops)
+        };
+        use CropKind::{Face, SmallFace, UpscaledFace};
+        let photo = (800, 600);
+        let whole = Some(1.4);
+        for (face, size, scale, want) in [
+            // It slides inward at an edge, and shrinks to the short side.
+            (
+                [700., 400., 800., 600.],
+                320,
+                whole,
+                ([520, 320, 280], UpscaledFace),
+            ),
+            ([100., 50., 700., 550.], 320, whole, ([100, 0, 600], Face)),
+            ([400., 300., 700., 600.], 320, None, ([390, 280, 320], Face)),
+            // Halves go to the even number: a side of 262.5, a left of 40.5.
+            (
+                [200., 200., 387.5, 300.],
+                100,
+                whole,
+                ([163, 119, 262], Face),
+            ),
+            ([151., 153., 251., 253.], 321, None, ([40, 42, 321], Face)),
+            // Under 48 pixels only a crop of the face's own size is refused.
+            (
+                [10., 10., 57., 57.],
+                100,
+                whole,
+                ([350, 250, 100], SmallFace),
+            ),
+            ([10., 10., 57., 57.], 100, None, ([0, 0, 100], Face)),
+        ] {
+            assert_eq!(cut(photo, face, size, scale), Some(want), "{face:?}");
+        }
+        for face in [
+            [5000., 5000., 5100., 5100.],
+            [50., 50., 50., 50.],
+            [f64::NAN, 0., 100., 100.],
+            [0., 0., f64::INFINITY, 100.],
+            [f64::NEG_INFINITY, 0., f64::INFINITY, 100.],
+        ] {
+            assert_eq!(cut(photo, face, 320, whole), None, "{face:?}");
+            assert_eq!(cut(photo, face, 320, None), None, "{face:?}");
+        }
+        // Finite numbers whose difference is not.
+        let huge = [f64::MIN, 0., f64::MAX, 100.];
+        assert_eq!(cut(photo, huge, 320, whole), None);
+        assert_eq!(cut(photo, huge, 320, None), Some(([0, 0, 320], Face)));
     }
 
     #[test]

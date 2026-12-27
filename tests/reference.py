@@ -186,6 +186,65 @@ def clip_reference_images() -> dict:
     }
 
 
+# --- The tag task: pixlstash/tasks/tag_task.py, inference/workflows/tagging.py
+# --- and utils/image_processing/face_utils.py -------------------------------
+
+PIXLSTASH_TAGGER_IMAGE_SIZE_FULL = 576
+MIN_FACE_CROP_PX = 48
+
+
+def expand_bbox_to_square(
+    bbox, img_width: int, img_height: int, target_size: int
+) -> list:
+    """Expand [x1, y1, x2, y2] outward from its centre to a square of
+    ``target_size`` pixels, kept inside the image."""
+    x1, y1, x2, y2 = bbox
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    side = max(1, min(int(round(target_size)), img_width, img_height))
+    nx1 = max(0, min(img_width - side, int(round(cx - side / 2.0))))
+    ny1 = max(0, min(img_height - side, int(round(cy - side / 2.0))))
+    return [nx1, ny1, nx1 + side, ny1 + side]
+
+
+def _build_quality_crop(img: Image.Image, bbox, target: int, face_scale):
+    """``TagTask._build_quality_crop`` for a picture's largest face, or None for
+    a picture without one: ``(crop, kind)``. It raises where the task logs the
+    error and goes on without a crop."""
+    w, h = img.size
+    if bbox is not None:
+        x1, y1, x2, y2 = (float(v) for v in bbox)
+        long_side = max(x2 - x1, y2 - y1)
+        if not long_side > 0:
+            raise ValueError(f"degenerate face bbox {bbox}")
+        if not (0 <= (x1 + x2) / 2 <= w and 0 <= (y1 + y2) / 2 <= h):
+            raise ValueError(f"face bbox {bbox} lies outside the {w}x{h} frame")
+        if not (face_scale and long_side < MIN_FACE_CROP_PX):
+            side = face_scale * long_side if face_scale else target
+            expanded = expand_bbox_to_square(bbox, w, h, side)
+            upscaled = face_scale and expanded[2] - expanded[0] < target
+            return img.crop(expanded), "upscaled_face" if upscaled else "face"
+    centre_bbox = [w / 2.0, h / 2.0, w / 2.0, h / 2.0]
+    expanded = expand_bbox_to_square(centre_bbox, w, h, target)
+    return img.crop(expanded), "small_face" if bbox is not None else "centre"
+
+
+def quality_crop(img: Image.Image, bbox, target: int, face_scale):
+    """The crop ``TagTask._preload_images`` keeps, as an array, and its kind, or
+    zeros and None where the task makes no crop."""
+    try:
+        crop, kind = _build_quality_crop(img, bbox, target, face_scale)
+    except (ValueError, OverflowError):
+        return np.zeros((target, target, 3), np.uint8), None
+    return np.asarray(crop.resize((target, target), Image.Resampling.BILINEAR)), kind
+
+
+def pixlstash_tagger_input(img: Image.Image) -> np.ndarray:
+    """``TaggingWorkflow.full_pass_input`` for the PixlStash tagger."""
+    size = PIXLSTASH_TAGGER_IMAGE_SIZE_FULL
+    return np.asarray(img.resize((size, size), Image.Resampling.BILINEAR))
+
+
 # --- WD14: pixlstash/image_loading_dataset_prepper.py and wd14.py -----------
 
 WD14_HF_REPO = "SmilingWolf/wd-convnext-tagger-v3"

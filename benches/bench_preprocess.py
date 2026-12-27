@@ -17,10 +17,15 @@ libpixlstash all release the GIL while they work.
 libpixlstash is given ``np.asarray(picture)``, as the backend would give it,
 and copies it in. Making that array is a copy inside Pillow, so its cost is
 shown on its own line.
+
+The third table is the tag task's work on picture files: read, decode, turn
+upright, make the tagger's input and cut a centre crop. The task does it on
+four Python threads, so libpixlstash gets four workers.
 """
 
 import os
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -34,7 +39,12 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests")
 )
 from reference import clip_preprocess as clip_preprocess_py  # noqa: E402
-from reference import wd14_preprocess  # noqa: E402
+from reference import (  # noqa: E402
+    exif_transposed,
+    pixlstash_tagger_input,
+    quality_crop,
+    wd14_preprocess,
+)
 
 SIZES = {
     "camera 4000x3000": (3000, 4000),
@@ -78,6 +88,7 @@ def main() -> None:
         )
 
     throughput(rng)
+    tag_task(rng)
 
 
 def _pictures(rng, h: int, w: int) -> np.ndarray:
@@ -122,6 +133,46 @@ def throughput(rng) -> None:
                 f"{rate(serial_rs):8.0f} {rate(batch_rs):11.0f}"
             )
     pool.shutdown()
+
+
+def tag_task(rng) -> None:
+    """Pictures per second for a batch of files, prepared for each tagger."""
+    turned = Image.Exif()
+    turned[0x0112] = 6
+    kinds = {
+        "PNG 832x1216": ((1216, 832), "png", {}),
+        "WebP 832x1216": ((1216, 832), "webp", {"quality": 90}),
+        "JPEG 4000x3000": ((3000, 4000), "jpg", {"quality": 90}),
+        "JPEG on its side": ((3000, 4000), "jpg", {"quality": 90, "exif": turned}),
+    }
+    print(f"\ntag task, {BATCH} files, pictures per second (4 threads)")
+    print(f"{'file':22} {'tagger':10} {'python':>9} {'rust':>8}")
+    cv2.setNumThreads(-1)
+    with ThreadPoolExecutor(4) as pool, tempfile.TemporaryDirectory() as folder:
+        for label, ((h, w), suffix, options) in kinds.items():
+            path = os.path.join(folder, f"picture.{suffix}")
+            Image.fromarray(_pictures(rng, h, w)).save(path, **options)
+            paths = [path] * BATCH
+            for tagger, full_py, prepare in (
+                (
+                    "PixlStash",
+                    pixlstash_tagger_input,
+                    libpixlstash.pixlstash_tagger_prepare_files,
+                ),
+                ("WD14", wd14_preprocess, libpixlstash.wd14_prepare_files),
+            ):
+
+                def one(path):
+                    with Image.open(path) as image:
+                        picture = exif_transposed(image).convert("RGB")
+                    return full_py(picture), quality_crop(picture, None, 320, None)
+
+                python = best(lambda: list(pool.map(one, paths)))
+                rust = best(lambda: prepare(paths, faces=[None] * BATCH, workers=4))
+                print(
+                    f"{label:22} {tagger:10} {BATCH / python * 1000:9.1f} "
+                    f"{BATCH / rust * 1000:8.1f}"
+                )
 
 
 if __name__ == "__main__":
