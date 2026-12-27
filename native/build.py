@@ -276,6 +276,168 @@ def _checkout(name: str, target: Path) -> Path:
     return target
 
 
+def _patch_libavif_unknown_properties(avif: Path) -> None:
+    """Do not copy the item properties libavif does not know to each item.
+
+    An item can name one property many times, and many items can name the same
+    one. libavif copies the property's data each time, for a caller that reads
+    ``avifImage::properties``. Nothing here reads it, so the copies are left
+    out. An item with an unknown property that it marks as essential is still
+    ignored.
+
+    libavif's open pull request 3466 keeps the property and stores its data
+    once. This change can go when a release has that.
+    """
+    _patch_once(
+        avif / "src" / "read.c",
+        """\
+                // Will be forwarded to the user through avifImage::properties.
+                avifProperty * dstProp = (avifProperty *)avifArrayPush(&item->properties);
+                AVIF_CHECKERR(dstProp != NULL, AVIF_RESULT_OUT_OF_MEMORY);
+                dstProp->isOpaque = AVIF_TRUE;
+                memcpy(dstProp->type, srcProp->type, sizeof(dstProp->type));
+                memcpy(dstProp->u.opaque.usertype, srcProp->u.opaque.usertype, sizeof(dstProp->u.opaque.usertype));
+                AVIF_CHECKRES(
+                    avifRWDataSet(&dstProp->u.opaque.boxPayload, srcProp->u.opaque.boxPayload.data, srcProp->u.opaque.boxPayload.size));
+""",
+        """\
+                // libpixlstash: nothing reads unknown properties, so they are not copied to the item.
+""",
+    )
+
+
+def _patch_libavif_joined_data(avif: Path) -> None:
+    """Free an item's joined data as soon as nothing reads it.
+
+    When the file holds an item's data in several places, libavif joins them in
+    a new buffer. It made the buffers of all the tiles before it decoded the
+    first one, and kept each buffer until the file was closed. Now:
+
+    - A tile's data is read just before the tile is decoded.
+    - The buffer goes to dav1d, which frees it when no frame needs it any more.
+      This is only for a file with one picture, because the layers of a
+      progressive one share the buffer. Freeing it straight after the decode
+      would be too early: dav1d can still hold a part of a frame that the data
+      did not finish.
+    - The buffer of an EXIF or XMP item is freed once the picture has its copy.
+
+    An item that is read again is joined again.
+    """
+    read = avif / "src" / "read.c"
+    _patch_once(
+        read,
+        """\
+            sample->partialData = item->partialMergedExtents;
+""",
+        """\
+            sample->partialData = item->partialMergedExtents;
+            if (item->ownsMergedExtents && !partialByteCount && !offset && decoder->imageCount == 1) {
+                // libpixlstash: the sample takes the joined data over from the item.
+                sample->ownsData = AVIF_TRUE;
+                sample->partialData = AVIF_FALSE;
+                item->ownsMergedExtents = AVIF_FALSE;
+                memset(&item->mergedExtents, 0, sizeof(item->mergedExtents));
+            }
+""",
+    )
+    _patch_once(
+        read,
+        """\
+
+        avifDecodeSample * sample = &tile->input->samples.sample[nextImageIndex];
+        avifResult prepareResult = avifDecoderPrepareSample(decoder, sample, 0);
+        if (prepareResult != AVIF_RESULT_OK) {
+            return prepareResult;
+        }
+""",
+        "",
+    )
+    _patch_once(
+        read,
+        """\
+        const avifDecodeSample * sample = &tile->input->samples.sample[nextImageIndex];
+        if (sample->data.size < sample->size) {
+""",
+        """\
+        avifDecodeSample * sample = &tile->input->samples.sample[nextImageIndex];
+        // libpixlstash: read here, not for all tiles before the first decode.
+        AVIF_CHECKRES(avifDecoderPrepareSample(decoder, sample, 0));
+        if (sample->data.size < sample->size) {
+""",
+    )
+    _patch_once(
+        read,
+        """\
+            AVIF_CHECKRES(avifImageSetMetadataXMP(image, xmpContents.data, xmpContents.size));
+        }
+""",
+        """\
+            AVIF_CHECKRES(avifImageSetMetadataXMP(image, xmpContents.data, xmpContents.size));
+        }
+        if (item->ownsMergedExtents) {
+            avifRWDataFree(&item->mergedExtents); // libpixlstash: the image has its own copy.
+        }
+""",
+    )
+    dav1d = avif / "src" / "codec_dav1d.c"
+    _patch_once(
+        dav1d,
+        """\
+    // This data is owned by the decoder; nothing to free here
+    (void)buf;
+    (void)cookie;
+""",
+        """\
+    (void)buf;
+    avifFree(cookie); // libpixlstash: the data the sample handed over, or NULL.
+""",
+    )
+    _patch_once(
+        dav1d,
+        """\
+    if (dav1d_data_wrap(&dav1dData, sample->data.data, sample->data.size, avifDav1dFreeCallback, NULL) != 0) {
+        return AVIF_FALSE;
+    }
+""",
+        """\
+    void * handedOver = sample->ownsData ? (void *)sample->data.data : NULL;
+    if (dav1d_data_wrap(&dav1dData, sample->data.data, sample->data.size, avifDav1dFreeCallback, handedOver) != 0) {
+        return AVIF_FALSE;
+    }
+    if (handedOver) {
+        // libpixlstash: dav1d frees the data now. The sample is read again if it is decoded again.
+        memset(&((avifDecodeSample *)sample)->data, 0, sizeof(sample->data));
+        ((avifDecodeSample *)sample)->ownsData = AVIF_FALSE;
+    }
+""",
+    )
+
+
+def _patch_libavif_empty_extents(avif: Path) -> None:
+    """Keep one of an item's extents when they take no space in the file.
+
+    An extent is a place in the file where an item has data. The file can say
+    that its index, offset and length take 0 bytes each. An item's extents are
+    then all the same and empty, and it can claim 65,535 of them in 6 bytes.
+    libavif stored each one. One is enough to mark the item as listed.
+
+    libavif's open pull request 3372 refuses such a file. That is not used: the
+    pictures of an animation do not need these items, and Pillow opens it.
+    """
+    _patch_once(
+        avif / "src" / "read.c",
+        """\
+        for (int extentIter = 0; extentIter < extentCount; ++extentIter) {
+""",
+        """\
+        if (extentCount > 1 && !indexSize && !offsetSize && !lengthSize) {
+            extentCount = 1; // libpixlstash: the others are the same and empty.
+        }
+        for (int extentIter = 0; extentIter < extentCount; ++extentIter) {
+""",
+    )
+
+
 def _cmake(
     source: Path, build: Path, prefix: Path, options: list[str], jobs: int
 ) -> None:
@@ -412,6 +574,9 @@ def main() -> None:
     if sys.platform == "win32":
         _patch_dav1d_for_msvc(dav1d)
     _checkout("libyuv", avif / "ext" / "libyuv")
+    _patch_libavif_unknown_properties(avif)
+    _patch_libavif_joined_data(avif)
+    _patch_libavif_empty_extents(avif)
     _cmake(avif, builds / "libavif", prefix, LIBAVIF_OPTIONS, args.jobs)
     for name in ("yuv", "dav1d"):
         if not any((prefix / "lib").glob(f"*{name}.*")):

@@ -25,6 +25,9 @@ SHA-256, or a commit checked by its full id. `build.py` copies each one's
 licence file into `licenses/` next to the built libraries, and a built wheel
 must carry those files.
 
+`build.py` also changes libavif before the build, so that a small file cannot
+make it store the same data many times.
+
 | Library | Version | Licence | Used for |
 |---|---|---|---|
 | libheif | 1.23.7 | LGPL-3.0-or-later | HEIC and HEIF |
