@@ -17,6 +17,7 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::batch::{Panicked, guarded, parallel_map};
@@ -38,7 +39,7 @@ pub enum PrepareError {
     Decode(DecodeError),
     /// The picture could not be resized.
     Image(ImageError),
-    /// The batch was cancelled before this picture was started.
+    /// The batch was cancelled before this picture was finished.
     Cancelled,
     /// A bug in this crate: the code for this picture panicked. The message
     /// is the panic's.
@@ -144,25 +145,41 @@ pub fn clip_prepare<'a>(picture: impl Into<ImageView<'a>>) -> Result<ClipPrepare
 ///
 /// See [`PrepareError`].
 pub fn clip_prepare_file(path: &Path) -> Result<ClipPrepared, PrepareError> {
+    prepare_file(path, None)
+}
+
+/// [`clip_prepare_file`], [`PrepareError::Cancelled`] if `cancel` stops the
+/// decode.
+fn prepare_file(
+    path: &Path,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<ClipPrepared, PrepareError> {
     let bytes = decode::read_file(path)?;
-    let decoded = decode::decode(&bytes)?;
+    let decoded = decode::decode_until(&bytes, cancel).map_err(|e| {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            PrepareError::Cancelled
+        } else {
+            e.into()
+        }
+    })?;
     drop(bytes);
     clip_prepare(&decoded.upright()?)
 }
 
 /// [`clip_prepare_file`] for each of `paths`, `workers` pictures at a time,
 /// in the order given. Once `cancel` is set, pictures not yet started are
-/// [`PrepareError::Cancelled`]; those under way finish.
+/// [`PrepareError::Cancelled`], and so is a JPEG still being decoded, which
+/// stops part way; other pictures under way finish.
 pub fn clip_prepare_files(
     paths: &[PathBuf],
     workers: usize,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Vec<Result<ClipPrepared, PrepareError>> {
     parallel_map(paths.len(), workers, |i| {
         if cancel.load(Ordering::Relaxed) {
             return Err(PrepareError::Cancelled);
         }
-        guarded(|| clip_prepare_file(&paths[i]))
+        guarded(|| prepare_file(&paths[i], Some(cancel)))
     })
 }
 
@@ -207,13 +224,47 @@ mod tests {
 
     #[test]
     fn a_cancelled_batch_starts_no_picture() {
-        let cancel = AtomicBool::new(true);
+        let cancel = Arc::new(AtomicBool::new(true));
         let paths = vec![PathBuf::from("/nonexistent/a.png"); 3];
         let results = clip_prepare_files(&paths, 2, &cancel);
         assert!(
             results
                 .iter()
                 .all(|r| matches!(r, Err(PrepareError::Cancelled)))
+        );
+    }
+
+    #[test]
+    fn a_batch_cancelled_while_it_decodes_a_jpeg_stops_there() {
+        // A flat grey baseline JPEG, large enough to be under way when the
+        // flag is set. Each table has one code, the bit 0: no change in DC,
+        // and end of block. So every block is two zero bits.
+        let side = 4096_u16;
+        let [hi, lo] = side.to_be_bytes();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([0xFF, 0xC0, 0, 11, 8, hi, lo, hi, lo, 1, 1, 0x11, 0]);
+        for table in [0x00, 0x10] {
+            jpeg.extend([0xFF, 0xC4, 0, 20, table, 1]);
+            jpeg.extend([0; 16]);
+        }
+        jpeg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
+        jpeg.extend(vec![0; usize::from(side / 8).pow(2) / 4]);
+        jpeg.extend([0xFF, 0xD9]);
+        let path = std::env::temp_dir().join(format!("test-cancel-{}.jpg", std::process::id()));
+        std::fs::write(&path, jpeg).unwrap();
+        let cancel = Arc::default();
+        let results = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                AtomicBool::store(&cancel, true, Ordering::Relaxed);
+            });
+            clip_prepare_files(std::slice::from_ref(&path), 1, &cancel)
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            matches!(results[..], [Err(PrepareError::Cancelled)]),
+            "not stopped"
         );
     }
 

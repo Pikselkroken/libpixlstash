@@ -25,7 +25,8 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::exif;
 use crate::image::{ImageError, check_size};
@@ -319,9 +320,22 @@ pub fn sniff(data: &[u8]) -> Option<Format> {
 /// WebP's Huffman tables, which `image-webp` 0.2.5 does not count (see the
 /// README's known gap).
 pub fn decode(data: &[u8]) -> Result<Decoded, DecodeError> {
+    decode_until(data, None)
+}
+
+/// [`decode`], giving up on a JPEG soon after `cancel` is set, with whatever
+/// error `zune-jpeg`'s stop becomes: a caller that gave a flag reads it to
+/// tell a cancelled picture from a damaged one.
+pub(crate) fn decode_until(
+    data: &[u8],
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Decoded, DecodeError> {
     let format = sniff(data).ok_or(DecodeError::Format)?;
     let (image, meta) = match format {
-        Format::Jpeg => (decode_jpeg(data)?, exif::jpeg_metadata(data)),
+        Format::Jpeg => (
+            decode_jpeg_as(data, true, cancel)?,
+            exif::jpeg_metadata(data),
+        ),
         Format::Png => (
             decode_png(data)?,
             exif::png_metadata(data).map_err(corrupt)?,
@@ -409,28 +423,34 @@ pub(crate) fn truncated() -> DecodeError {
 }
 
 pub(crate) fn decode_jpeg(data: &[u8]) -> Result<Image, DecodeError> {
-    decode_jpeg_as(data, true)
+    decode_jpeg_as(data, true, None)
 }
 
 /// A three-component JPEG's samples as stored, with no colour conversion:
 /// how libtiff has libjpeg decode a JPEG-compressed RGB TIFF.
 pub(crate) fn decode_jpeg_unconverted(data: &[u8]) -> Result<Image, DecodeError> {
-    decode_jpeg_as(data, false)
+    decode_jpeg_as(data, false, None)
 }
 
-fn decode_jpeg_as(data: &[u8], convert: bool) -> Result<Image, DecodeError> {
-    match decode_jpeg_with(data, true, convert) {
+fn decode_jpeg_as(
+    data: &[u8],
+    convert: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Image, DecodeError> {
+    match decode_jpeg_with(data, true, convert, cancel) {
         Ok(image) => Ok(image),
         // libjpeg-turbo carries on past damaged scan data with a warning,
         // which Pillow ignores, so such a picture opens there. It refuses a
         // file that ends before the decoder is done. A complete file reaches
         // its end-of-image marker; a truncated one does not.
         Err(strict_error) if ends_after_scan(data) => {
-            decode_jpeg_with(data, false, convert).map_err(|lenient_error| match lenient_error {
-                // Out of memory clears with time; the damage does not. Say
-                // the one the task can act on.
-                DecodeError::OutOfMemory(_) => lenient_error,
-                _ => strict_error,
+            decode_jpeg_with(data, false, convert, cancel).map_err(|lenient_error| {
+                match lenient_error {
+                    // Out of memory clears with time; the damage does not. Say
+                    // the one the task can act on.
+                    DecodeError::OutOfMemory(_) => lenient_error,
+                    _ => strict_error,
+                }
             })
         }
         Err(strict_error) => Err(strict_error),
@@ -458,7 +478,12 @@ pub(crate) fn jpeg_size(data: &[u8]) -> Result<(usize, usize, usize), DecodeErro
     Ok((width, height, components))
 }
 
-fn decode_jpeg_with(data: &[u8], strict: bool, convert: bool) -> Result<Image, DecodeError> {
+fn decode_jpeg_with(
+    data: &[u8],
+    strict: bool,
+    convert: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Image, DecodeError> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
@@ -470,6 +495,10 @@ fn decode_jpeg_with(data: &[u8], strict: bool, convert: bool) -> Result<Image, D
         .set_max_height(usize::from(u16::MAX))
         .set_strict_mode(strict);
     let mut decoder = JpegDecoder::new_with_options(Cursor::new(data), options);
+    if let Some(cancel) = cancel {
+        let cancel = Arc::clone(cancel);
+        decoder.set_cancel(move || cancel.load(Ordering::Relaxed));
+    }
     decoder.decode_headers().map_err(corrupt)?;
     if !convert {
         let stored = decoder

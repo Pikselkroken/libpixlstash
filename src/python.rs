@@ -21,8 +21,8 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use numpy::{PyArray1, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::create_exception;
@@ -512,15 +512,15 @@ create_exception!(
     libpixlstash,
     Cancelled,
     pyo3::exceptions::PyException,
-    "A picture a cancelled batch did not start."
+    "A picture a cancelled batch did not finish."
 );
 
-/// A flag a batch checks between pictures. Set it from any thread to stop
-/// the batch: pictures under way finish, and the rest fail with
-/// ``Cancelled``.
+/// A flag a batch checks between pictures and while it decodes a JPEG. Set it
+/// from any thread to stop the batch: a JPEG being decoded and pictures not
+/// yet started fail with ``Cancelled``, and other pictures under way finish.
 #[pyclass(frozen)]
 struct Cancel {
-    set: AtomicBool,
+    set: Arc<AtomicBool>,
 }
 
 #[pymethods]
@@ -528,7 +528,7 @@ impl Cancel {
     #[new]
     fn new() -> Self {
         Cancel {
-            set: AtomicBool::new(false),
+            set: Arc::default(),
         }
     }
 
@@ -550,7 +550,7 @@ impl Cancel {
 
 /// The Python exception for one picture's [`PrepareError`], as
 /// [`chain_error`] gives them, and ``Cancelled`` for a picture a cancelled
-/// batch did not start.
+/// batch did not finish.
 fn prepare_error(err: PrepareError) -> PyErr {
     match err {
         PrepareError::Read(e) => os_error(e),
@@ -635,12 +635,12 @@ fn rows<'py>(
 /// from the place of each picture that failed to its exception: an
 /// ``OSError`` for a file that cannot be read, a ``MemoryError`` for a
 /// picture there is no memory for, a ``ValueError`` for one that does not
-/// decode, ``Cancelled`` for one a cancelled batch did not start, and an
+/// decode, ``Cancelled`` for one a cancelled batch did not finish, and an
 /// ``InternalError`` for a bug met on it. A failed picture's input is NaN
 /// and its hash ``None``; the others are still made.
 ///
 /// ``workers`` pictures are prepared at a time, without the GIL; by default
-/// one per core. Setting ``cancel`` stops the batch between pictures.
+/// one per core. Setting ``cancel`` stops the batch: see ``Cancel``.
 #[pyfunction]
 #[pyo3(signature = (paths, workers = None, cancel = None))]
 fn clip_prepare_files<'py>(
@@ -651,7 +651,7 @@ fn clip_prepare_files<'py>(
 ) -> PyResult<Prepared<'py>> {
     no_panic(|| {
         let workers = batch_threads(workers, paths.len())?;
-        let never = AtomicBool::new(false);
+        let never = Arc::default();
         let results = py.detach(|| {
             let flag = cancel.as_ref().map_or(&never, |c| &c.get().set);
             prepare::clip_prepare_files(&paths, workers, flag)
